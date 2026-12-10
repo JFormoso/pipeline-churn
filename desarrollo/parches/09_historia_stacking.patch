@@ -1,0 +1,367 @@
+diff --git a/reconstruir_historia.py b/reconstruir_historia.py
+new file mode 100644
+index 0000000..b34993b
+--- /dev/null
++++ b/reconstruir_historia.py
+@@ -0,0 +1,138 @@
++#!/usr/bin/env python3
++"""Replay 2019 con la configuración de la caminata (sin decisiones de envío 2019).
++Nuevo estado independiente. --hasta 202006 repite la evaluación; no abre julio.
++Reejecutar con los mismos argumentos para continuar meses incompletos.
++"""
++from __future__ import annotations
++import argparse
++import json
++import re
++import time
++from pathlib import Path
++from benchmark_final_2019 import snapshot
++from churn4 import calendario as cal, ciclo, integracion as I, produccion as P
++from churn4 import modelos_extendidos as M, stacking_general as S
++from churn4.almacen import Estado
++from churn4.config import cargar
++
++BASE = Path('config/caminata_3sem_h6.toml')
++CONFIG = Path('config/caminata_hist_3sem_h6.toml')
++ORIGINAL = Path('../experimentos/00_original/estado')
++ANTERIOR = Path('../experimentos/08_caminata_3sem_h6/estado')
++RAIZ = Path('../experimentos/09_caminata_hist_3sem_h6')
++DATOS = Path('../datos_originales')
++HIST = cal.rango(201908, 201912)
++
++
++def configurar(base, nueva):
++    texto = base.read_text()
++    cfg = cargar(base)
++    if (cfg['produccion']['semillas'] != 3 or cfg['integracion']['hilos'] != 6
++        or cfg['stacking_general']['modelos'] != ['v3','v4','v5']
++        or cfg['stacking_general']['desde_produccion'] != 202001
++        or cfg['integracion']['stacking_principal'] != 'contemporaneo'
++        or not cfg['integracion']['activa'] or cfg['integracion'].get('replay_historico')
++        or cfg['modelos_extendidos']['sombra']):
++        raise ValueError('La configuración de origen no es la acordada')
++    texto,n = re.subn(r'(?m)^desde_produccion[ \t]*=[ \t]*202001[^\n]*$', 'desde_produccion = 201908  # warm-up retrospectivo', texto)
++    if n != 1 or texto.count('[integracion]\n') != 1:
++        raise ValueError('Formato inesperado de configuración')
++    texto = texto.replace('[integracion]\n', '[integracion]\nreplay_historico = true\n',1)
++    if nueva.exists():
++        if nueva.read_text() != texto: raise ValueError('Configuración histórica existente distinta')
++    else:
++        with nueva.open('x') as f: f.write(texto)
++    nuevo = cargar(nueva)
++    # Demostrar que las únicas modificaciones metodológicas son el inicio y la autorización del replay.
++    import copy
++    prueba = copy.deepcopy(nuevo)
++    prueba['stacking_general']['desde_produccion'] = 202001
++    prueba['integracion'].pop('replay_historico')
++    prueba['_ruta'] = cfg['_ruta']
++    if prueba != cfg: raise ValueError('Se modificaron otros parámetros')
++    return nuevo
++
++
++def enlazar(raiz, datos, mes):
++    src=(datos/f'{mes}.csv').resolve(strict=True)
++    if not src.is_file(): raise ValueError(f'No es archivo: {src}')
++    dest=raiz/'input'/src.name
++    dest.parent.mkdir(parents=True,exist_ok=True)
++    if dest.exists() or dest.is_symlink():
++        if not dest.is_file() or not dest.samefile(src): raise ValueError(f'Entrada incompatible: {dest}')
++    else: dest.symlink_to(src)
++    return dest
++
++
++def preparar(a):
++    if not (ANTERIOR/'integracion_config.json').is_file(): raise ValueError('Falta manifiesto de la caminata anterior')
++    # Verificar que la configuración base y los HPO son exactamente los de enero-junio.
++    I.verificar_config(Estado(ANTERIOR),cargar(BASE))
++    for b in P.BASES:
++        if P.elegido(Estado(ORIGINAL),b,201908) != P.elegido(Estado(ANTERIOR),b,202001):
++            raise ValueError('HPO histórico distinto de la caminata anterior')
++    cfg=configurar(BASE,CONFIG)
++    if not RAIZ.exists():
++        RAIZ.mkdir()
++        e=snapshot(ORIGINAL,RAIZ/'estado',201908,cfg)
++        if e.meses('crudo') != cal.rango(201901,201907) or e.meses('etiquetas') != cal.rango(201901,201905):
++            raise RuntimeError('Snapshot inicial incompleto')
++        if any(j>=201908 for b in ('v3','v4','v5','promedio_general') for j in e.meses('scores',b)):
++            raise RuntimeError('Snapshot contiene scores no admitidos')
++        if list((e.raiz/'decisiones').glob('*.json')): raise RuntimeError('Snapshot contiene decisiones')
++        I.verificar_config(e,cfg)
++    else:
++        if not (RAIZ/'estado/integracion_config.json').is_file():
++            raise RuntimeError('Preparación incompleta: revisar destino; no se sobrescribe')
++        e=Estado(RAIZ/'estado'); I.verificar_config(e,cfg)
++    return e,cfg
++
++
++def validar_historia(e,cfg,mes):
++    for b in ('v3','v4','v5'):
++        if S._meta(e,cfg,b,mes,mes) is None: raise RuntimeError(f'Score histórico faltante: {b} {mes}')
++    if not e.existe('scores',mes,I.NOMBRE): raise RuntimeError(f'Promedio histórico faltante: {mes}')
++    meta=json.loads(P._ruta_meta(e,I.NOMBRE,mes).read_text())
++    if meta['tipo']!='replay': raise RuntimeError(f'Promedio histórico incompatible: {mes}')
++
++
++def ejecutar(hasta):
++    e,cfg=preparar(hasta)
++    for mes in cal.rango(201908,hasta):
++        historico=mes<=201912
++        log=e.raiz/'logs'/f'{"replay" if historico else "ciclo"}_{mes}.json'
++        if log.exists():
++            if historico: validar_historia(e,cfg,mes)
++            else:
++                r=json.loads(log.read_text())
++                if r['mes']!=mes or not (RAIZ/'output'/f'churn_{mes}.csv').is_file():
++                    raise RuntimeError(f'Ciclo incompleto {mes}')
++            print(f'{mes}: ya completado',flush=True); continue
++        # No avanzar si hay archivos futuros, incluso de una ejecución interrumpida distinta.
++        if any(j>mes for j in e.meses('crudo')) or any(p.stem.isdigit() and int(p.stem)>mes for p in (RAIZ/'input').glob('*.csv')):
++            raise RuntimeError(f'Hay información futura en el estado/entrada de {mes}')
++        src=enlazar(RAIZ,DATOS,mes)
++        t=time.perf_counter(); print(f'{mes}: {"replay histórico" if historico else "caminata integrada"}',flush=True)
++        if historico:
++            info=ciclo.procesar_datos(e,cfg,mes,src)
++            if not info['ventana']['completa']: raise RuntimeError('Ventana histórica incompleta')
++            modelos={b:P.modelo_base(e,cfg,b,mes,6,replay_historico=True) for b in P.BASES}
++            modelos['v5']=M.modelo_base(e,e,cfg,'v5',mes,6,replay_historico=True)
++            P.promedio(e,cfg,mes); I.promedio(e,cfg,mes)
++            validar_historia(e,cfg,mes)
++            r={'mes':mes,'tipo':'replay','ventana':info['ventana'],'modelos':modelos,'segundos':round(time.perf_counter()-t,3)}
++            tmp=log.with_suffix('.tmp'); tmp.write_text(json.dumps(r,indent=2)); tmp.replace(log)
++            print(f'{mes}: scores guardados, {r["segundos"]:.1f} s',flush=True)
++        else:
++            esperado=cal.rango(max(201908,cal.sumar(mes,-7)),cal.sumar(mes,-2))
++            r=ciclo.ciclo_mensual(e,cfg,mes,src,RAIZ/'output',6)
++            st=r['stacking']['modos']['contemporaneo']
++            if not st['activo'] or st['meses']!=esperado:
++                raise RuntimeError(f'Stacking no coincide con la historia prevista: {st}, esperado {esperado}')
++            print(f'{mes}: {r["decision"]["envios"]} contactos; stacking {st["meses"]}; {r["segundos"]["total"]:.1f} s',flush=True)
++    print(f'Completado hasta {hasta}: {RAIZ.resolve()}',flush=True)
++
++if __name__=='__main__':
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--hasta',type=int,choices=[201912,202001,202002,202003,202004,202005,202006],default=201912)
++    ejecutar(p.parse_args().hasta)
+diff --git a/src/churn4/envios_robustos.py b/src/churn4/envios_robustos.py
+index d267b0c..e0fbb9a 100644
+--- a/src/churn4/envios_robustos.py
++++ b/src/churn4/envios_robustos.py
+@@ -19,13 +19,17 @@ def _leer(estado, cfg, nombre, j, origen, permitir_desarrollo=False):
+         raise RuntimeError(f'score incompleto: {nombre} {j}')
+     meta = json.loads(ruta.read_text())
+     if (meta.get('mes') != j or not meta.get('huella')
+-            or meta.get('tipo') not in ('produccion', 'desarrollo')
++            or meta.get('tipo') not in ('produccion', 'desarrollo', 'replay')
+             or meta.get('origen_decision', j) > j
+             or (meta.get('origen_lista') is not None and meta['origen_lista'] > j)
+             or not all(cal.target_maduro(t, j) for t in meta.get('meses_entrenamiento', []))):
+         raise FugaTemporal(f'procedencia inválida: {nombre} {j}')
+     if meta['tipo'] == 'desarrollo' and not permitir_desarrollo:
+         return None, meta
++    if meta['tipo'] == 'replay':
++        from .stacking_general import replay_admitido
++        if not replay_admitido(cfg, j) or nombre != 'promedio_general':
++            return None, meta
+     d = estado.vista(origen).leer('scores', j, nombre)
+     col = cfg['columnas']['id']
+     if (d.empty or d[col].isna().any() or not d[col].is_unique
+diff --git a/src/churn4/integracion.py b/src/churn4/integracion.py
+index 491d409..b49bf6d 100644
+--- a/src/churn4/integracion.py
++++ b/src/churn4/integracion.py
+@@ -28,9 +28,11 @@ def activo(cfg, mes):
+     if not c.get('activa', False):
+         return False
+     desde = cfg['stacking_general']['desde_produccion']
+-    if desde != 202001:
+-        raise ValueError('La integración requiere corte de producción 202001')
+-    return mes >= desde
++    esperado = 201908 if c.get('replay_historico', False) else 202001
++    if desde != esperado:
++        raise ValueError('Corte de stacking incompatible con la modalidad histórica')
++    # El replay solo genera scores; las decisiones evaluadas empiezan en 2020.
++    return mes >= 202001
+ 
+ 
+ def verificar_config(estado, cfg):
+@@ -78,7 +80,7 @@ def promedio(estado, cfg, mes):
+     if any(len(s) != len(ids) or not ids.isin(s.index).all() for s in ss):
+         raise ValueError('Carteras distintas en promedio general')
+     fuentes = [S._meta(estado, cfg, b, mes, mes)['huella'] for b in modelos]
+-    meta = dict(modelo=NOMBRE, mes=mes, tipo='produccion', origen_decision=mes,
++    meta = dict(modelo=NOMBRE, mes=mes, tipo='replay' if S.replay_admitido(cfg, mes) else 'produccion', origen_decision=mes,
+                 componentes=list(modelos), huella=huella('promedio_general_v1', modelos, fuentes))
+     if not P._ya_hecho(estado, NOMBRE, mes, meta):
+         P._guardar(estado, cfg, NOMBRE, mes, ids.to_numpy(),
+diff --git a/src/churn4/modelos_extendidos.py b/src/churn4/modelos_extendidos.py
+index 97195ce..b0bf0c3 100644
+--- a/src/churn4/modelos_extendidos.py
++++ b/src/churn4/modelos_extendidos.py
+@@ -133,11 +133,15 @@ def ventana(estado, cfg, modelo, mes):
+     return v['efectivos']
+ 
+ 
+-def modelo_base(fuente, destino, cfg, modelo, mes, hilos=None, *, retrospectivo=False):
++def modelo_base(fuente, destino, cfg, modelo, mes, hilos=None, *, retrospectivo=False, replay_historico=False):
+     """Lee matrices de la fuente, guarda solo en destino. No usa scores previos.
+     En un replay 2019 los scores se etiquetan desarrollo, nunca producción.
+     """
+-    if mes < DESDE_PRODUCCION and not retrospectivo:
++    if replay_historico:
++        from .stacking_general import replay_admitido
++        if retrospectivo or not replay_admitido(cfg, mes) or hilos != cfg['integracion']['hilos']:
++            raise FugaTemporal('Replay histórico no autorizado')
++    if mes < DESDE_PRODUCCION and not (retrospectivo or replay_historico):
+         raise FugaTemporal('v5/v6b antes de 202001 requiere replay retrospectivo explícito')
+     if cfg['features'].get('rezago_rotura_por_cliente', False):
+         raise ValueError('Usar tratamiento de roturas del baseline')
+@@ -157,11 +161,13 @@ def modelo_base(fuente, destino, cfg, modelo, mes, hilos=None, *, retrospectivo=
+         seleccion, ausentes = L.seleccionar(leer_esquema(fuente), spec)
+         cache = huella('longitudinal', L.VERSION, cfg['roturas'], cfg['columnas'],
+                        cfg['calendario']['primer_mes'], spec, seleccion, str(fuente.raiz.resolve()))
+-    tipo = 'desarrollo' if retrospectivo else 'produccion'
++    tipo = 'replay' if replay_historico else ('desarrollo' if retrospectivo else 'produccion')
+     meta = P._procedencia(cfg, modelo, e, train, origen, mes, tipo)
+     meta.update(huella=huella('extendido', VERSION, meta['huella'], tipo, cache, hilos,
+                               str(fuente.raiz.resolve())), fuente_features=base,
+                 definicion_experimental_hasta=201912, ventana_completa=True)
++    if replay_historico:
++        meta['hilos'] = hilos
+     if cache is not None:
+         meta.update(longitudinal=cache, variables_longitudinales=seleccion, ausentes=ausentes)
+     if P._ya_hecho(destino, modelo, mes, meta):
+diff --git a/src/churn4/produccion.py b/src/churn4/produccion.py
+index 9d66e4a..9ef417d 100644
+--- a/src/churn4/produccion.py
++++ b/src/churn4/produccion.py
+@@ -97,7 +97,7 @@ def _entrenar_y_puntuar(cfg: dict, e: dict, Xtr, ytr, wtr, Xte, hilos: int | Non
+     return np.mean(preds, axis=0), {k: round(v, 2) for k, v in seg.items()}
+ 
+ 
+-def modelo_base(estado: Estado, cfg: dict, variante: str, mes: int, hilos: int | None = None) -> dict:
++def modelo_base(estado: Estado, cfg: dict, variante: str, mes: int, hilos: int | None = None, *, replay_historico=False) -> dict:
+     """Entrena con la ventana de m y guarda el score de m (una vez)."""
+     c = cfg["calendario"]
+     e = elegido(estado, variante, mes)
+@@ -105,7 +105,14 @@ def modelo_base(estado: Estado, cfg: dict, variante: str, mes: int, hilos: int |
+     meses_train = v["efectivos"]
+     if not meses_train:
+         raise RuntimeError(f"{mes}: no hay meses de entrenamiento con target maduro")
+-    meta = _procedencia(cfg, variante, e, meses_train, c["origen_listas_produccion"], mes, "produccion")
++    if replay_historico:
++        from .stacking_general import replay_admitido
++        if not replay_admitido(cfg, mes) or not v["completa"] or hilos != cfg['integracion']['hilos']:
++            raise ValueError('Replay histórico no autorizado o ventana/hilos incompatibles')
++    meta = _procedencia(cfg, variante, e, meses_train, c["origen_listas_produccion"], mes,
++                        "replay" if replay_historico else "produccion")
++    if replay_historico:
++        meta.update(huella=huella(meta['huella'], 'replay', hilos), definicion_experimental_hasta=201912, hilos=hilos)
+     meta["ventana_completa"] = v["completa"]
+     if _ya_hecho(estado, variante, mes, meta):
+         return {"modelo": variante, "reutilizado": True, "segundos": {}}
+diff --git a/src/churn4/stacking_general.py b/src/churn4/stacking_general.py
+index 24bf502..7d4a1e0 100644
+--- a/src/churn4/stacking_general.py
++++ b/src/churn4/stacking_general.py
+@@ -19,6 +19,13 @@ MODOS = {"contemporaneo", "temporal", "robusto", "contemporaneo_robusto"}
+ MODOS_ROBUSTOS = {"robusto", "contemporaneo_robusto"}
+ 
+ 
++def replay_admitido(cfg, mes):
++    """Warm-up retrospectivo explícito, nunca los scores de HPO o experimentos viejos."""
++    return (cfg.get('integracion', {}).get('replay_historico', False) is True
++            and cfg['stacking_general']['desde_produccion'] == 201908
++            and 201908 <= mes <= 201912)
++
++
+ def _config(cfg, modo):
+     s = cfg["stacking_general"]
+     modelos = tuple(s["modelos"])
+@@ -45,7 +52,17 @@ def _meta(estado, cfg, b, j, origen):
+     if not ruta.exists() or not existe:
+         raise RuntimeError(f"score incompleto: {b} {j}")
+     m = json.loads(ruta.read_text())
+-    if m.get("tipo") != "produccion":
++    if replay_admitido(cfg, j):
++        if m.get('tipo') != 'replay':
++            return None
++        if (m.get('semillas') != P.semillas(cfg) or m.get('hilos') != cfg['integracion']['hilos']
++                or m.get('definicion_experimental_hasta') != 201912
++                or m.get('meses_entrenamiento') != cal.ventana_entrenamiento(j)):
++            raise FugaTemporal(f'Replay incompatible: {b} {j}')
++        elegido = P.elegido(estado, 'v3' if b == 'v5' else b, j)
++        if any(m.get(k) != elegido[k] for k in ('params','arboles','opcion_baja1')):
++            raise FugaTemporal(f'Hiperparámetros incompatibles: {b} {j}')
++    elif m.get("tipo") != "produccion" or (cfg.get('integracion', {}).get('replay_historico') and j < 202001):
+         return None
+     if (m.get("modelo") != b or m.get("mes") != j or m.get("origen_decision") != j
+             or (m.get("origen_lista") is not None and cal.diferencia(m["origen_lista"], j) > 0)
+@@ -165,7 +182,7 @@ def puntuar(estado, cfg, mes, modo="temporal"):
+     meta = {"estrategia": nombre, "mes": mes, "tipo": "produccion", "huella": firma,
+             "modelos": list(modelos), "meses_entrenamiento": meses, "rezagos": rez,
+             "pesos_mes": pesos, "desde_produccion": s["desde_produccion"],
+-            "fuentes": [{"modelo": b, "mes": j, "huella": m["huella"] if m else None} for b,j,m in fuentes]}
++            "fuentes": [{"modelo": b, "mes": j, "huella": m["huella"] if m else None, "tipo": m.get("tipo") if m else None} for b,j,m in fuentes]}
+     if P._ya_hecho(estado, nombre, mes, meta):
+         return {**base, "activo": True, "reutilizado": True}
+     Xs, ys, ws = [], [], []
+diff --git a/tests/test_replay_historico.py b/tests/test_replay_historico.py
+new file mode 100644
+index 0000000..5d0b271
+--- /dev/null
++++ b/tests/test_replay_historico.py
+@@ -0,0 +1,54 @@
++import json
++import pytest
++from churn4 import calendario as cal, produccion as P, integracion as I, stacking_general as S, envios_robustos as E
++from churn4.almacen import FugaTemporal
++from test_integracion import integrado  # noqa: F401
++from test_stacking_general import caso  # noqa: F401
++from test_modelos_extendidos import datos  # noqa: F401
++
++
++def habilitar(cfg):
++    cfg['integracion']['replay_historico']=True
++    cfg['stacking_general']['desde_produccion']=201908
++    cfg['integracion']['hilos']=6
++    cfg['produccion']['semillas']=3
++
++
++def test_historia_enero_y_ventana(integrado,monkeypatch):
++    e,cfg=integrado
++    habilitar(cfg)
++    ele={'params':{},'arboles':4,'opcion_baja1':'positivo_0.5'}
++    monkeypatch.setattr(P,'elegido',lambda *a: ele)
++    for j in cal.rango(201908,201912):
++        for b in ['v3','v4','v5']:
++            p=P._ruta_meta(e,b,j); m=json.loads(p.read_text())
++            m.update(ele,tipo='replay',meses_entrenamiento=cal.ventana_entrenamiento(j),
++                     semillas=P.semillas(cfg),hilos=6,definicion_experimental_hasta=201912)
++            p.write_text(json.dumps(m))
++        I.promedio(e,cfg,j)
++    assert not I.activo(cfg,201912) and I.activo(cfg,202001)
++    for j in cal.rango(202001,202005):
++        st=I.puntuar(e,cfg,j)
++        assert st['activo']
++        assert st['modos']['contemporaneo']['meses']==cal.rango(max(201908,cal.sumar(j,-7)),cal.sumar(j,-2))
++        d=I.decidir(e,cfg,j,st)
++        assert d['scores']=='stacking_general_contemporaneo' and not d['referencia_arranque']
++    p=P._ruta_meta(e,'v3',201912); m=json.loads(p.read_text()); m['semillas']=[1]; p.write_text(json.dumps(m))
++    with pytest.raises(FugaTemporal,match='Replay incompatible'): S._meta(e,cfg,'v3',201912,202002)
++
++
++def test_no_acepta_scores_viejos(integrado):
++    e,cfg=integrado; habilitar(cfg)
++    assert S.meses_entrenamiento(e,cfg,202001)==[]
++    assert S._meta(e,cfg,'v3',201912,202001) is None
++
++
++def test_replay_real_tres_semillas(datos):
++    from churn4 import modelos_extendidos as M
++    cfg,f,d=datos
++    cfg['integracion']={}; cfg['stacking_general']={}; habilitar(cfg)
++    for b in P.BASES: P.modelo_base(f,cfg,b,201908,6,replay_historico=True)
++    M.modelo_base(f,f,cfg,'v5',201908,6,replay_historico=True)
++    for b in ('v3','v4','v5'):
++        m=S._meta(f,cfg,b,201908,201908)
++        assert m['tipo']=='replay' and m['semillas']==P.semillas(cfg)

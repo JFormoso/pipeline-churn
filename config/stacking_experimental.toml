@@ -1,0 +1,16 @@
+# Fragmento para la futura configuración integrada. No es una configuración completa de churn4.
+# Las decisiones de producción todavía NO usan estas secciones.
+[stacking_general]
+modelos = ["v3", "v4", "v5"]
+desde_produccion = 202001
+rezagos = [1, 2]
+min_meses = 3
+max_meses = 6
+lambda_por_fila = 0.0001
+
+[prevalencia]
+ventana = 6
+min_meses = 3
+ratio_bajo = 0.5
+ratio_alto = 2.0
+peso_anomalo = 0.25

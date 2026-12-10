@@ -1,0 +1,490 @@
+diff --git a/config/stacking_experimental.toml b/config/stacking_experimental.toml
+new file mode 100644
+index 0000000..343d364
+--- /dev/null
++++ b/config/stacking_experimental.toml
+@@ -0,0 +1,16 @@
++# Fragmento para la futura configuración integrada. No es una configuración completa de churn4.
++# Las decisiones de producción todavía NO usan estas secciones.
++[stacking_general]
++modelos = ["v3", "v4", "v5"]
++desde_produccion = 202001
++rezagos = [1, 2]
++min_meses = 3
++max_meses = 6
++lambda_por_fila = 0.0001
++
++[prevalencia]
++ventana = 6
++min_meses = 3
++ratio_bajo = 0.5
++ratio_alto = 2.0
++peso_anomalo = 0.25
+diff --git a/src/churn4/prevalencia.py b/src/churn4/prevalencia.py
+new file mode 100644
+index 0000000..21d8d38
+--- /dev/null
++++ b/src/churn4/prevalencia.py
+@@ -0,0 +1,62 @@
++"""Monitoreo causal (en el sentido temporal) del target, sin cambiar las etiquetas."""
++from __future__ import annotations
++
++import json
++from statistics import median
++
++from . import calendario as cal
++
++CLASES = {"BAJA+1", "BAJA+2", "CONTINUA"}
++
++
++def diagnosticar(estado, cfg: dict, origen: int) -> list[dict]:
++    """Cada mes se compara solo con meses anteriores; nunca se leen targets inmaduros."""
++    c = cfg["prevalencia"]
++    n, minimo = c["ventana"], c["min_meses"]
++    bajo, alto, peso = c["ratio_bajo"], c["ratio_alto"], c["peso_anomalo"]
++    if not (1 <= minimo <= n and 0 < bajo < 1 < alto and 0 < peso <= 1):
++        raise ValueError("configuración de prevalencia inválida")
++    vista = estado.vista(origen)
++    col_id = cfg["columnas"]["id"]
++    filas = []
++    for j in sorted(vista.meses_etiquetados()):
++        et = vista.etiquetas(j)
++        if (et.empty or et[col_id].isna().any() or not et[col_id].is_unique
++                or not et["clase_ternaria"].isin(CLASES).all()
++                or not et["madura_en"].eq(cal.mes_madurez(j)).all()):
++            raise ValueError(f"etiquetas inválidas: {j}")
++        conteo = int(et["clase_ternaria"].eq("BAJA+2").sum())
++        tasa = conteo / len(et)
++        # Ventana de meses calendario; no se rellenan faltantes.
++        prev = [r for r in filas if 1 <= cal.diferencia(j, r["mes"]) <= n]
++        med = median(r["tasa"] for r in prev) if len(prev) >= minimo else None
++        ratio = tasa / med if med is not None and med > 0 else None
++        nivel = ("sin_referencia" if ratio is None else "baja" if ratio < bajo
++                 else "alta" if ratio > alto else "normal")
++        consecutivos = 0
++        if nivel in ("baja", "alta"):
++            consecutivos = 1
++            if filas and filas[-1]["nivel"] == nivel and cal.diferencia(j, filas[-1]["mes"]) == 1:
++                consecutivos += filas[-1]["consecutivos"]
++        filas.append(dict(mes=j, madura_en=cal.mes_madurez(j), clientes=len(et), baja2=conteo,
++                          tasa=tasa, referencia=med, ratio=ratio, nivel=nivel,
++                          meses_referencia=[r["mes"] for r in prev], consecutivos=consecutivos,
++                          peso_robusto=peso if nivel in ("baja", "alta") else 1.0))
++    return filas
++
++
++def registrar(estado, cfg: dict, origen: int) -> list[dict]:
++    """Foto inmutable por origen. No toca targets ni decisiones de envío."""
++    filas = diagnosticar(estado, cfg, origen)
++    ruta = estado.raiz / "diagnostico" / "prevalencia" / f"{origen}.json"
++    ruta.parent.mkdir(parents=True, exist_ok=True)
++    texto = json.dumps({"origen": origen, "config": cfg["prevalencia"], "meses": filas},
++                       indent=2, sort_keys=True, allow_nan=False)
++    if ruta.exists():
++        if ruta.read_text() != texto:
++            raise RuntimeError(f"diagnóstico de prevalencia incompatible: {ruta}")
++    else:
++        tmp = ruta.with_suffix(".tmp")
++        tmp.write_text(texto)
++        tmp.replace(ruta)
++    return filas
+diff --git a/src/churn4/stacking_general.py b/src/churn4/stacking_general.py
+new file mode 100644
+index 0000000..a80244c
+--- /dev/null
++++ b/src/churn4/stacking_general.py
+@@ -0,0 +1,195 @@
++"""Stacking experimental configurable. No modifica el ciclo ni las decisiones originales.
++
++Solo admite scores de producción a partir de un corte explícito. Los tres modos
++se guardan por separado; las probabilidades ponderadas no se presumen calibradas.
++"""
++from __future__ import annotations
++
++import json
++
++import numpy as np
++import pandas as pd
++
++from . import calendario as cal, prevalencia
++from . import produccion as P
++from .almacen import FugaTemporal
++from .config import huella
++
++MODOS = {"contemporaneo", "temporal", "robusto"}
++
++
++def _config(cfg, modo):
++    s = cfg["stacking_general"]
++    modelos = tuple(s["modelos"])
++    if (modo not in MODOS or len(modelos) < 2 or len(set(modelos)) != len(modelos)
++            or any(not b.isidentifier() for b in modelos)
++            or not 1 <= s["min_meses"] <= s["max_meses"]
++            or not np.isfinite(s["lambda_por_fila"]) or s["lambda_por_fila"] <= 0
++            or any(type(k) is not int or k <= 0 for k in s["rezagos"])
++            or len(set(s["rezagos"])) != len(s["rezagos"])):
++        raise ValueError("configuración de stacking_general inválida")
++    cal.a_indice(s["desde_produccion"])
++    return s, modelos, [] if modo == "contemporaneo" else s["rezagos"]
++
++
++def _meta(estado, cfg, b, j, origen):
++    if cal.diferencia(j, origen) > 0:
++        raise FugaTemporal(f"score futuro: {j} en {origen}")
++    if cal.diferencia(j, cfg["stacking_general"]["desde_produccion"]) < 0:
++        return None
++    ruta = P._ruta_meta(estado, b, j)
++    existe = estado.existe("scores", j, b)
++    if not ruta.exists() and not existe:
++        return None
++    if not ruta.exists() or not existe:
++        raise RuntimeError(f"score incompleto: {b} {j}")
++    m = json.loads(ruta.read_text())
++    if m.get("tipo") != "produccion":
++        return None
++    if (m.get("modelo") != b or m.get("mes") != j or m.get("origen_decision") != j
++            or (m.get("origen_lista") is not None and cal.diferencia(m["origen_lista"], j) > 0)
++            or not m.get("huella") or not m.get("meses_entrenamiento")
++            or not all(cal.target_maduro(t, j) for t in m["meses_entrenamiento"])):
++        raise FugaTemporal(f"procedencia inválida: {b} {j}")
++    return m
++
++
++def _leer(estado, cfg, b, j, origen):
++    if _meta(estado, cfg, b, j, origen) is None:
++        return None
++    d = estado.leer("scores", j, b)
++    col = cfg["columnas"]["id"]
++    if (d.empty or d[col].isna().any() or not d[col].is_unique
++            or not np.isfinite(d["score"]).all() or not d["score"].between(0, 1).all()):
++        raise ValueError(f"scores inválidos: {b} {j}")
++    return d.set_index(col)["score"]
++
++
++def _logit(p):
++    p = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
++    return np.log(p) - np.log1p(-p)
++
++
++def matriz(estado, cfg, mes_fila, origen, modo="temporal"):
++    _, modelos, rez = _config(cfg, modo)
++    actual = {b: _leer(estado, cfg, b, mes_fila, origen) for b in modelos}
++    if any(v is None for v in actual.values()):
++        raise RuntimeError(f"faltan scores actuales de producción de {mes_fila}")
++    ids = actual[modelos[0]].index
++    for v in actual.values():
++        if len(v) != len(ids) or not ids.isin(v.index).all():
++            raise ValueError(f"carteras actuales distintas en {mes_fila}")
++    l0 = {b: _logit(actual[b].reindex(ids)) for b in modelos}
++    cols, nombres = list(l0.values()), [f"{b}_l0" for b in modelos]
++    for k in rez:
++        for b in modelos:
++            prev = _leer(estado, cfg, b, cal.sumar(mes_fila, -k), origen)
++            v = prev.reindex(ids).to_numpy() if prev is not None else np.full(len(ids), np.nan)
++            falta = np.isnan(v)
++            cols.extend([np.where(falta, l0[b], _logit(np.where(falta, 0.5, v))), falta.astype(float)])
++            nombres.extend([f"{b}_l{k}", f"{b}_sin_l{k}"])
++    return np.column_stack(cols), ids.to_numpy(), nombres
++
++
++def meses_entrenamiento(estado, cfg, mes, modo="temporal"):
++    s, modelos, _ = _config(cfg, modo)
++    candidatos = [j for j in estado.vista(mes).meses_etiquetados()
++                  if cal.diferencia(j, mes) <= -2
++                  and cal.diferencia(j, s["desde_produccion"]) >= 0
++                  and all(_meta(estado, cfg, b, j, mes) is not None for b in modelos)]
++    return sorted(candidatos)[-s["max_meses"]:]
++
++
++def _sigmoid(z):
++    return np.exp(-np.logaddexp(0., -z))
++
++
++def ajustar(X, y, pesos, lambda_por_fila):
++    """Logística L2 ponderada, intercepto libre, pesos normalizados a n.
++
++    Estandarización ponderada y Newton con descenso de objetivo.
++    """
++    X, y, a = np.asarray(X, float), np.asarray(y, float), np.asarray(pesos, float)
++    if (not np.isfinite(X).all() or not np.isfinite(a).all() or (a <= 0).any()
++            or not np.isin(y, [0, 1]).all() or len(np.unique(y)) != 2):
++        raise ValueError("datos inválidos o target de una sola clase")
++    a = a / a.mean()
++    mu = np.average(X, axis=0, weights=a)
++    sd = np.sqrt(np.average((X - mu)**2, axis=0, weights=a))
++    sd[sd < 1e-12] = 1.
++    Z = np.column_stack([np.ones(len(X)), (X - mu) / sd])
++    lam = lambda_por_fila * len(y)
++    pen = np.full(Z.shape[1], lam); pen[0] = 0.
++    w = np.zeros(Z.shape[1])
++    base = np.average(y, weights=a)
++    w[0] = np.log(base / (1 - base))
++    def objetivo(w):
++        z = Z @ w
++        return float(a @ (np.logaddexp(0., z) - y*z) + .5 * (pen*w) @ w)
++    for _ in range(50):
++        p = _sigmoid(Z @ w)
++        g = Z.T @ (a * (p-y)) + pen*w
++        H = Z.T @ (Z * (a*p*(1-p))[:, None]) + np.diag(pen)
++        paso = np.linalg.solve(H, g)
++        if np.max(np.abs(paso)) < 1e-8:
++            return w, mu, sd, lam
++        f = objetivo(w)
++        escala = 1.
++        while escala >= 2**-20:
++            nuevo = w - escala*paso
++            if objetivo(nuevo) <= f + 1e-10:
++                w = nuevo
++                break
++            escala /= 2
++        else:
++            raise RuntimeError("stacking: no converge el descenso")
++    raise RuntimeError("stacking: máximo de iteraciones alcanzado")
++
++
++def puntuar(estado, cfg, mes, modo="temporal"):
++    s, modelos, rez = _config(cfg, modo)
++    nombre = f"stacking_general_{modo}"
++    meses = meses_entrenamiento(estado, cfg, mes, modo)
++    base = {"estrategia": nombre, "meses": meses}
++    if len(meses) < s["min_meses"]:
++        return {**base, "activo": False, "motivo": "meses_insuficientes"}
++    diag = prevalencia.diagnosticar(estado, cfg, mes) if modo == "robusto" else []
++    por_mes = {r["mes"]: r["peso_robusto"] for r in diag}
++    pesos = {j: por_mes.get(j, 1.) for j in meses}
++    # Registrar también los scores usados como rezagos (incluidos los ausentes).
++    origenes = sorted({cal.sumar(j, -k) for j in [*meses, mes] for k in [0, *rez]})
++    fuentes = [(b, j, _meta(estado, cfg, b, j, mes)) for b in modelos for j in origenes]
++    firma = huella("stacking_general_v1", s, modo, meses, pesos, fuentes,
++                   cfg.get("prevalencia") if modo == "robusto" else None)
++    meta = {"estrategia": nombre, "mes": mes, "tipo": "produccion", "huella": firma,
++            "modelos": list(modelos), "meses_entrenamiento": meses, "rezagos": rez,
++            "pesos_mes": pesos, "desde_produccion": s["desde_produccion"],
++            "fuentes": [{"modelo": b, "mes": j, "huella": m["huella"] if m else None} for b,j,m in fuentes]}
++    if P._ya_hecho(estado, nombre, mes, meta):
++        return {**base, "activo": True, "reutilizado": True}
++    Xs, ys, ws = [], [], []
++    col = cfg["columnas"]["id"]
++    for j in meses:
++        X, ids, nombres = matriz(estado, cfg, j, mes, modo)
++        et = estado.vista(mes).etiquetas(j)
++        if (et[col].isna().any() or not et[col].is_unique or len(et) != len(ids)
++                or not et["clase_ternaria"].isin(prevalencia.CLASES).all()
++                or not et["madura_en"].eq(cal.mes_madurez(j)).all()):
++            raise ValueError(f"etiquetas inválidas: {j}")
++        clases = et.set_index(col)["clase_ternaria"].reindex(ids)
++        if clases.isna().any():
++            raise ValueError(f"faltan etiquetas: {j}")
++        Xs.append(X); ys.append(clases.eq("BAJA+2").to_numpy(float)); ws.append(np.full(len(ids), pesos[j]))
++    X, y, a = np.vstack(Xs), np.concatenate(ys), np.concatenate(ws)
++    if len(np.unique(y)) != 2:
++        return {**base, "activo": False, "motivo": "target_una_clase"}
++    w, mu, sd, lam = ajustar(X, y, a, s["lambda_por_fila"])
++    Xm, ids, nombres_m = matriz(estado, cfg, mes, mes, modo)
++    if nombres != nombres_m:
++        raise RuntimeError("columnas incompatibles")
++    score = _sigmoid(w[0] + ((Xm - mu) / sd) @ w[1:])
++    meta.update(filas_entrenamiento=len(y), coeficientes=dict(zip(["intercepto", *nombres], w.tolist())),
++                medias=dict(zip(nombres, mu.tolist())), desvios=dict(zip(nombres, sd.tolist())),
++                lambda_=lam, prevalencia_train=float(y.mean()), prevalencia_ponderada=float(np.average(y, weights=a)))
++    P._guardar(estado, cfg, nombre, mes, ids, score, meta)
++    return {**base, "activo": True, "reutilizado": False}
+diff --git a/tests/test_stacking_general.py b/tests/test_stacking_general.py
+new file mode 100644
+index 0000000..fd26c2d
+--- /dev/null
++++ b/tests/test_stacking_general.py
+@@ -0,0 +1,193 @@
++"""Pruebas con almacenamiento en memoria; mismas vistas temporales que Estado."""
++import json
++
++import numpy as np
++import pandas as pd
++import pytest
++
++from churn4 import calendario as cal, prevalencia as pr, stacking_general as st
++from churn4 import produccion as P
++from churn4.almacen import Estado, FugaTemporal
++from churn4.config import cargar
++
++
++class EstadoMemoria(Estado):
++    def __init__(self, raiz):
++        super().__init__(raiz)
++        self.datos = {}
++
++    def meses(self, tipo, sub=None):
++        return sorted(j for t,j,b in self.datos if (t,b)==(tipo,sub))
++
++    def existe(self, tipo, mes, sub=None):
++        return (tipo,mes,sub) in self.datos
++
++    def leer(self, tipo, mes, sub=None, columnas=None):
++        d = self.datos[tipo,mes,sub].copy()
++        return d if columnas is None else d[columnas]
++
++    def escribir_una_vez(self, df, tipo, mes, sub=None, forzar=False):
++        k = tipo,mes,sub
++        if k in self.datos:
++            pd.testing.assert_frame_equal(df, self.datos[k])
++        self.datos[k] = df.copy()
++        self.ruta(tipo, mes, sub).parent.mkdir(parents=True, exist_ok=True)
++
++
++@pytest.fixture
++def caso(tmp_path, cfg):
++    cfg.update(cargar("config/stacking_experimental.toml"))
++    cfg["stacking_general"]["modelos"] = ["v3", "v4", "v5", "v6b"]
++    e = EstadoMemoria(tmp_path)
++    col = cfg["columnas"]["id"]
++    ids = np.arange(100)
++    for j in cal.rango(201907, 202006):
++        n = 1 if j in (202002,202003) else 10
++        y = np.where(ids < n, "BAJA+2", np.where(ids==99,"BAJA+1","CONTINUA"))
++        e.escribir_una_vez(pd.DataFrame({col:ids,"clase_ternaria":y,"madura_en":cal.sumar(j,2)}),"etiquetas",j)
++        for k,b in enumerate(cfg["stacking_general"]["modelos"]):
++            score = np.clip(.25 - .002 * ids + .001*k*np.sin(ids),.001,.99)
++            meta = {"modelo":b,"mes":j,"tipo":"produccion","origen_decision":j,
++                    "meses_entrenamiento":cal.ventana_entrenamiento(j,4,2),"huella":f"{b}{j}"}
++            P._guardar(e,cfg,b,j,ids[::-1],score[::-1],meta)
++    return e,cfg
++
++
++def test_prevalencia_madura_y_ventana(caso):
++    e,cfg = caso
++    antes = pr.diagnosticar(e,cfg,202003)
++    assert antes[-1]["mes"]==202001
++    despues = pr.registrar(e,cfg,202005)
++    assert despues[:len(antes)] == antes
++    assert despues[-2]["nivel"] == "baja"
++    assert despues[-2]["peso_robusto"] == .25
++    assert despues[-1]["consecutivos"] == 2
++    assert len(despues[-1]["meses_referencia"]) == 6
++    assert pr.registrar(e,cfg,202005)==despues
++    assert (e.raiz/"diagnostico/prevalencia/202005.json").exists()
++
++
++def test_arranque_y_corte(caso):
++    e,cfg = caso
++    assert st.meses_entrenamiento(e,cfg,202004)==[202001,202002]
++    assert not st.puntuar(e,cfg,202004)["activo"]
++    assert st.meses_entrenamiento(e,cfg,202005)==[202001,202002,202003]
++    assert st._meta(e,cfg,"v3",201912,202005) is None
++    with pytest.raises(FugaTemporal):
++        st._meta(e,cfg,"v3",202006,202005)
++
++
++def test_rezagos_por_modelo(caso):
++    e,cfg=caso
++    d=e.datos["scores",202001,"v5"]
++    e.datos["scores",202001,"v5"]=d.iloc[1:]
++    X,ids,n=st.matriz(e,cfg,202002,202005)
++    i=np.where(ids==99)[0][0]
++    assert X[i,n.index("v5_sin_l1")]==1
++    assert X[i,n.index("v3_sin_l1")]==0
++    assert X[i,n.index("v5_l1")]==X[i,n.index("v5_l0")]
++    assert (X[:,n.index("v6b_sin_l2")]==1).all()
++    X,_,n=st.matriz(e,cfg,202002,202005,"contemporaneo")
++    assert X.shape==(100,4)
++
++
++def test_rechaza_cartera_distinta(caso):
++    e,cfg=caso
++    d=e.datos["scores",202005,"v5"]
++    e.datos["scores",202005,"v5"]=d.iloc[1:]
++    with pytest.raises(ValueError,match="carteras"):
++        st.matriz(e,cfg,202005,202005)
++
++
++def test_rechaza_procedencia_futura(caso):
++    e,cfg=caso
++    ruta=P._ruta_meta(e,"v3",202001)
++    m=json.loads(ruta.read_text()); m["meses_entrenamiento"]=[201912]
++    ruta.write_text(json.dumps(m))
++    with pytest.raises(FugaTemporal):
++        st.meses_entrenamiento(e,cfg,202005)
++
++
++def test_excluye_desarrollo(caso):
++    e,cfg=caso
++    ruta=P._ruta_meta(e,"v3",202001)
++    m=json.loads(ruta.read_text()); m["tipo"]="desarrollo"
++    ruta.write_text(json.dumps(m))
++    assert st.meses_entrenamiento(e,cfg,202005)==[202002,202003]
++
++
++def test_ponderacion_y_normalizacion():
++    X=np.zeros((100,2)); y=np.r_[np.ones(10),np.zeros(90)]
++    pesos=np.r_[np.full(10,.25),np.ones(90)]
++    w,_,_,lam=st.ajustar(X,y,pesos,1e-4)
++    assert st._sigmoid(w[0])==pytest.approx(np.average(y,weights=pesos))
++    w2,_,_,_=st.ajustar(X,y,pesos*3,1e-4)
++    assert np.allclose(w,w2) and lam==.01
++
++
++def test_tres_modos_y_reutilizacion(caso):
++    e,cfg=caso
++    for modo in ("contemporaneo","temporal","robusto"):
++        res=st.puntuar(e,cfg,202005,modo)
++        assert res["activo"] and not res["reutilizado"]
++        nombre=res["estrategia"]
++        df=e.leer("scores",202005,nombre)
++        assert len(df)==100 and df.score.between(0,1).all()
++        m=json.loads(P._ruta_meta(e,nombre,202005).read_text())
++        assert m["pesos_mes"]["202002"]==(.25 if modo=="robusto" else 1.)
++        assert m["filas_entrenamiento"]==300
++        assert st.puntuar(e,cfg,202005,modo)["reutilizado"]
++    a=e.leer("scores",202005,"stacking_general_temporal")
++    b=e.leer("scores",202005,"stacking_general_robusto")
++    assert not np.allclose(a.score,b.score)
++    # Una modificación en el score fuente no puede reutilizar el artefacto.
++    ruta=P._ruta_meta(e,"v3",202001)
++    m=json.loads(ruta.read_text()); m["huella"]="otra"; ruta.write_text(json.dumps(m))
++    with pytest.raises(RuntimeError,match="otra procedencia"):
++        st.puntuar(e,cfg,202005)
++
++
++def test_etiquetas_faltantes_no_son_negativas(caso):
++    e,cfg=caso
++    d=e.datos["etiquetas",202001,None]
++    e.datos["etiquetas",202001,None]=d.iloc[1:]
++    with pytest.raises(ValueError,match="etiquetas"):
++        st.puntuar(e,cfg,202005)
++
++
++def test_futuro_no_altera_diagnostico_ni_stacking(caso):
++    e,cfg=caso
++    a=pr.diagnosticar(e,cfg,202005)
++    st.puntuar(e,cfg,202005,"robusto")
++    e.datos["etiquetas",202004,None]["clase_ternaria"]="BAJA+2"
++    e.datos["scores",202006,"v3"]["score"]=0.
++    assert pr.diagnosticar(e,cfg,202005)==a
++    assert st.puntuar(e,cfg,202005,"robusto")["reutilizado"]
++
++
++def test_target_una_clase(caso):
++    e,cfg=caso
++    for j in [202001,202002,202003]:
++        e.datos["etiquetas",j,None]["clase_ternaria"]="CONTINUA"
++    res=st.puntuar(e,cfg,202005)
++    assert not res["activo"] and res["motivo"]=="target_una_clase"
++
++
++def test_prevalencia_alta_y_sin_referencia(caso):
++    e,cfg=caso
++    d=e.datos["etiquetas",202001,None]
++    d.loc[:49,"clase_ternaria"]="BAJA+2"
++    filas=pr.diagnosticar(e,cfg,202003)
++    assert filas[0]["nivel"]=="sin_referencia" and filas[0]["peso_robusto"]==1
++    assert filas[-1]["nivel"]=="alta" and filas[-1]["peso_robusto"]==.25
++
++
++def test_robusto_igual_sin_anomalias(caso):
++    e,cfg=caso
++    for j in [202002,202003]:
++        d=e.datos["etiquetas",j,None]
++        d.loc[:9,"clase_ternaria"]="BAJA+2"
++    st.puntuar(e,cfg,202005,"temporal")
++    st.puntuar(e,cfg,202005,"robusto")
++    pd.testing.assert_frame_equal(e.leer("scores",202005,"stacking_general_temporal"),
++                                  e.leer("scores",202005,"stacking_general_robusto"))

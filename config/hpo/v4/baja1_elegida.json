@@ -1,0 +1,65 @@
+{
+ "opcion_baja1": "positivo_0.25",
+ "params_default": {
+  "learning_rate": 0.04,
+  "num_leaves": 128,
+  "min_data_frac": 0.001,
+  "feature_fraction": 0.5,
+  "bagging_fraction": 0.8
+ },
+ "semillas": [
+  100019,
+  101019,
+  102019,
+  103019,
+  104019
+ ],
+ "disponible_desde": 201908,
+ "tabla": [
+  {
+   "opcion_baja1": "negativo",
+   "semillas": "[100019, 101019, 102019, 103019, 104019]",
+   "arboles": 191,
+   "ganancia_total": 513108724.13598716,
+   "gan_201905": 277704188.8479748,
+   "gan_201906": 235404535.28801242,
+   "segundos": 601.2
+  },
+  {
+   "opcion_baja1": "excluido",
+   "semillas": "[100019, 101019, 102019, 103019, 104019]",
+   "arboles": 146,
+   "ganancia_total": 520636377.60026884,
+   "gan_201905": 278490697.5276171,
+   "gan_201906": 242145680.07265177,
+   "segundos": 635.1
+  },
+  {
+   "opcion_baja1": "positivo_0.25",
+   "semillas": "[100019, 101019, 102019, 103019, 104019]",
+   "arboles": 151,
+   "ganancia_total": 532118856.793614,
+   "gan_201905": 287558328.51130986,
+   "gan_201906": 244560528.2823041,
+   "segundos": 585.1
+  },
+  {
+   "opcion_baja1": "positivo_0.5",
+   "semillas": "[100019, 101019, 102019, 103019, 104019]",
+   "arboles": 153,
+   "ganancia_total": 535346911.19810486,
+   "gan_201905": 289319783.79800105,
+   "gan_201906": 246027127.4001038,
+   "segundos": 635.7
+  },
+  {
+   "opcion_baja1": "positivo_1",
+   "semillas": "[100019, 101019, 102019, 103019, 104019]",
+   "arboles": 216,
+   "ganancia_total": 530715321.32625145,
+   "gan_201905": 287101238.2956339,
+   "gan_201906": 243614083.03061754,
+   "segundos": 737.2
+  }
+ ]
+}

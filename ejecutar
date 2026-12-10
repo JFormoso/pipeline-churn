@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+raiz="$(cd -P -- "$(dirname "$0")" && pwd -P)"
+cd "$raiz"
+config="$raiz/config/caminata_hist_3sem_h6.toml"
+uso() { echo 'Uso: ./ejecutar 202007|202008|202009 | --dashboard | --migrar --origen RUTA --datos RUTA | --inicializar --datos RUTA [--hasta 202006]'; }
+[[ $# -gt 0 ]] || { uso; exit 2; }
+# No es necesario caffeinate fuera de macOS.
+run=(uv run --locked)
+if command -v caffeinate >/dev/null 2>&1; then run=(caffeinate -i "${run[@]}"); fi
+case "$1" in
+ --migrar) shift; exec "${run[@]}" python scripts/migrar_estado.py "$@" ;;
+ --inicializar) shift; exec "${run[@]}" python scripts/inicializar.py "$@" ;;
+ --dashboard)
+   [[ $# -eq 1 ]] || { uso; exit 2; }
+   exec "${run[@]}" python dashboard.py --raiz "$raiz" --config "$config" ;;
+ 202007|202008|202009)
+   [[ $# -eq 1 ]] || { uso; exit 2; }
+   [[ -f "input/$1.csv" && ! -L "input/$1.csv" ]] || { echo "Falta el CSV regular input/$1.csv" >&2; exit 1; }
+   [[ ! -e "estado/.inicializacion.json" ]] || { echo 'Inicialización incompleta' >&2; exit 1; }
+   [[ ! -e "estado/logs/ciclo_$1.json" ]] || { echo 'Mes ya procesado. Usar --dashboard para regenerar.' >&2; exit 1; }
+   exec /usr/bin/time -p "${run[@]}" python dashboard.py --raiz "$raiz" --config "$config" --datos "$raiz/input" --mes "$1" ;;
+ *) uso; exit 2 ;;
+esac

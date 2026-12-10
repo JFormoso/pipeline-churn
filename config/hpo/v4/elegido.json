@@ -1,0 +1,46 @@
+{
+ "variante": "v4",
+ "trial": 24,
+ "params": {
+  "learning_rate": 0.026234726693082133,
+  "num_leaves": 309.0,
+  "min_data_frac": 0.004136651905357863,
+  "feature_fraction": 0.7664270577214204,
+  "bagging_fraction": 0.6304817766056339
+ },
+ "opcion_baja1": "positivo_0.25",
+ "arboles": 341,
+ "ganancia_validacion": {
+  "gan_201905": 292109710.1525513,
+  "gan_201906": 243518787.7529839
+ },
+ "semillas": [
+  100019,
+  101019,
+  102019,
+  103019,
+  104019
+ ],
+ "folds": [
+  {
+   "entrenar": [
+    201901,
+    201902,
+    201903
+   ],
+   "validar": 201905
+  },
+  {
+   "entrenar": [
+    201901,
+    201902,
+    201903,
+    201904
+   ],
+   "validar": 201906
+  }
+ ],
+ "disponible_desde": 201908,
+ "politica": "la m\u00e1s r\u00e1pida entre las que quedan a menos de 2,000,000 por fold de la mejor",
+ "n_trials": 40
+}

@@ -1,0 +1,131 @@
+diff --git a/src/churn4/features.py b/src/churn4/features.py
+index 2ebcda3..e59626c 100644
+--- a/src/churn4/features.py
++++ b/src/churn4/features.py
+@@ -98,6 +98,24 @@ def _mes_para_rezago(estado: Estado, cfg: dict, mes: int, variables: list[str],
+     if df is None:
+         return None
+     pendientes = [v for v in variables if v in _anuladas(estado, mes)]
++    # Opción experimental: recuperar por cliente sin modificar los NA de variables sanas.
++    # La opción vive en cfg["features"] para separar las huellas de matrices y scores.
++    if cfg["features"].get("rezago_rotura_por_cliente", False):
++        pendientes = [v for v in pendientes if df[v].isna().any()]
++        for k in range(1, cfg["features"]["rezago_rotura_max_atras"] + 1):
++            if not pendientes:
++                break
++            t = cal.sumar(mes, -k)
++            previo = _mes_tratado(estado, cfg, t, pendientes,
++                                  [v for v in rankear if v in pendientes])
++            if previo is None:
++                continue
++            rotas_t = _anuladas(estado, t)
++            for v in pendientes:
++                if v not in rotas_t:
++                    df[v] = df[v].fillna(previo[v].reindex(df.index))
++            pendientes = [v for v in pendientes if df[v].isna().any()]
++        return df
+     t = mes
+     for _ in range(cfg["features"]["rezago_rotura_max_atras"]):
+         if not pendientes:
+diff --git a/tests/test_recuperacion_por_cliente.py b/tests/test_recuperacion_por_cliente.py
+new file mode 100644
+index 0000000..befd948
+--- /dev/null
++++ b/tests/test_recuperacion_por_cliente.py
+@@ -0,0 +1,96 @@
++"""Recuperación opcional por cliente: solo valores anulados, hasta el límite calendario."""
++import numpy as np
++import pandas as pd
++import pytest
++
++from churn4 import features
++
++
++def _panel(monkeypatch):
++    def frame(ids, montos, cantidades):
++        return pd.DataFrame({"mcuenta": montos, "ctrx": cantidades},
++                            index=pd.Index(ids, name="numero_de_cliente"), dtype=float)
++    datos = {
++        201904: frame([1, 2, 4, 7], [100, 200, np.nan, 700], [1, 2, 3, 7]),
++        201905: frame([1, 2, 3, 7], [120, np.nan, 0, 710], [1, 2, 3, 7]),
++        201906: frame([1, 2, 3, 4, 5], [np.nan]*5, [np.nan, 2, 3, 4, 5]),
++        201907: frame([1, 2, 3, 4, 5], [999]*5, [999]*5),
++    }
++    rotas = {201906: {"mcuenta"}}
++    lecturas = []
++
++    def leer(estado, cfg, mes, variables, rankear):
++        lecturas.append(mes)
++        assert mes <= 201906
++        if mes not in datos:
++            return None
++        df = datos[mes][variables].copy()
++        for v in rankear:
++            df[v] = features._percentil_en_mes(df[v])
++        return df
++
++    monkeypatch.setattr(features, "_mes_tratado", leer)
++    monkeypatch.setattr(features, "_anuladas", lambda estado, mes: rotas.get(mes, set()))
++    return datos, rotas, lecturas
++
++
++def _recuperar(activo=True, max_atras=2, rankear=()):
++    cfg = {"features": {"rezago_rotura_max_atras": max_atras}}
++    if activo:
++        cfg["features"]["rezago_rotura_por_cliente"] = True
++    return features._mes_para_rezago(None, cfg, 201906, ["mcuenta", "ctrx"], list(rankear))
++
++
++def test_recupera_por_cliente_sin_alterar_sanas(monkeypatch):
++    _, _, lecturas = _panel(monkeypatch)
++    out = _recuperar()
++    assert list(out.index) == [1, 2, 3, 4, 5]
++    assert out.mcuenta.loc[1] == 120
++    assert out.mcuenta.loc[2] == 200
++    assert out.mcuenta.loc[3] == 0
++    assert out.mcuenta.loc[[4, 5]].isna().all()
++    assert np.isnan(out.ctrx.loc[1])  # NA legítimo no se imputa
++    assert lecturas == [201906, 201905, 201904]
++
++
++def test_compatibilidad_sin_opcion(monkeypatch):
++    _panel(monkeypatch)
++    out = _recuperar(activo=False)
++    assert out.mcuenta.loc[1] == 120
++    assert np.isnan(out.mcuenta.loc[2])
++
++
++def test_respeta_limite(monkeypatch):
++    _, _, lecturas = _panel(monkeypatch)
++    assert np.isnan(_recuperar(max_atras=1).mcuenta.loc[2])
++    assert lecturas == [201906, 201905]
++
++
++def test_omite_otro_mes_roto(monkeypatch):
++    _, rotas, _ = _panel(monkeypatch)
++    rotas[201905] = {"mcuenta"}
++    out = _recuperar()
++    assert out.mcuenta.loc[1] == 100
++    assert out.mcuenta.loc[2] == 200
++    assert np.isnan(out.mcuenta.loc[3])
++
++
++def test_mes_ausente(monkeypatch):
++    datos, _, _ = _panel(monkeypatch)
++    del datos[201905]
++    assert _recuperar().mcuenta.loc[2] == 200
++
++
++def test_percentil_del_mes_de_origen(monkeypatch):
++    _panel(monkeypatch)
++    out = _recuperar(rankear=["mcuenta"])
++    assert out.mcuenta.loc[1] == pytest.approx(.5)
++    assert out.mcuenta.loc[2] == pytest.approx(2/3)
++    assert out.mcuenta.loc[3] == 0
++
++
++def test_huella_separa_features():
++    cfg = {"features": {"rezago_rotura_max_atras": 2}, "roturas": {}}
++    anterior = features.carpeta(cfg, "v3", 201908)
++    cfg["features"]["rezago_rotura_por_cliente"] = True
++    assert features.carpeta(cfg, "v3", 201908) != anterior

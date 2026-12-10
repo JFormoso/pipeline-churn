@@ -1,0 +1,423 @@
+diff --git a/config/integracion_experimental.toml b/config/integracion_experimental.toml
+new file mode 100644
+index 0000000..fb74444
+--- /dev/null
++++ b/config/integracion_experimental.toml
+@@ -0,0 +1,10 @@
++# Fragmento: agregar a una copia de experimental.toml junto a los fragmentos
++# de stacking y envíos. El corte 202001 no admite scores de desarrollo en el stacking.
++[integracion]
++activa = true
++
++[modelos_extendidos]
++# v5 se entrena automáticamente si aparece en stacking_general.modelos.
++# v6b queda disponible pero no se entrena salvo petición explícita.
++sombra = []
++archivo_longitudinal = "longitudinal.toml"
+diff --git a/src/churn4/ciclo.py b/src/churn4/ciclo.py
+index f4e979b..164eeb2 100644
+--- a/src/churn4/ciclo.py
++++ b/src/churn4/ciclo.py
+@@ -63,7 +63,9 @@ def ciclo_mensual(estado: Estado, cfg: dict, mes: int, ruta_input: Path, carpeta
+                   hilos: int | None = None) -> dict:
+     """Ciclo completo de un mes: datos, v3 y v4, promedio, stacking, decisión de envío, entrega y reporte.
+     Lo ya guardado (datos tratados, scores, decisiones) se reutiliza sin recalcular."""
+-    from . import produccion as P, stacking
++    from . import produccion as P, stacking, integracion as I
++    if I.activo(cfg, mes):
++        I.verificar_config(estado, cfg)
+     t0 = time.perf_counter()
+     info = procesar_datos(estado, cfg, mes, ruta_input)
+     cron = Cronometro()
+@@ -76,7 +78,7 @@ def ciclo_mensual(estado: Estado, cfg: dict, mes: int, ruta_input: Path, carpeta
+     with cron("modelos"):
+         for b in P.BASES:
+             modelos[b] = P.modelo_base(estado, cfg, b, mes, hilos)
+-        extras = cfg.get("modelos_extendidos", {}).get("sombra", [])
++        extras = I.extras(cfg, mes)
+         if extras:
+             from . import modelos_extendidos as E
+             if len(set(extras)) != len(extras) or not set(extras) <= set(E.MODELOS):
+@@ -86,9 +88,9 @@ def ciclo_mensual(estado: Estado, cfg: dict, mes: int, ruta_input: Path, carpeta
+                                             retrospectivo=mes < E.DESDE_PRODUCCION)
+     with cron("stacking"):
+         P.promedio(estado, cfg, mes)
+-        st = stacking.puntuar(estado, cfg, mes)
++        st = I.puntuar(estado, cfg, mes) if I.activo(cfg, mes) else stacking.puntuar(estado, cfg, mes)
+     with cron("seleccion"):
+-        decision = P.decidir_envio(estado, cfg, mes)
++        decision = I.decidir(estado, cfg, mes, st) if I.activo(cfg, mes) else P.decidir_envio(estado, cfg, mes)
+     with cron("entrega"):
+         entrega = P.entregar(estado, cfg, mes, carpeta_salida)
+     with cron("reporte"):
+diff --git a/src/churn4/cli.py b/src/churn4/cli.py
+index 7261e0f..875f8aa 100644
+--- a/src/churn4/cli.py
++++ b/src/churn4/cli.py
+@@ -116,8 +116,11 @@ def main(argv=None):
+                 raise SystemExit(f"el ciclo de modelos empieza en {c['primer_mes_prediccion']}")
+             r = ciclo.ciclo_mensual(estado, cfg, m, entrada / f"{m}.csv", salida, args.hilos)
+             d, s = r["decision"], r["segundos"]
+-            como = f"umbral {d['umbral']}" if d["estrategia"] == "stacking_umbral" else \
+-                f"respaldo: promedio, fracción {d['fraccion']:.4f} con {d['meses_usados']}"
++            como = f"{d['estrategia']}, ranking {d['scores']}"
++            if d.get('umbral') is not None:
++                como += f", umbral {d['umbral']}"
++            elif 'fraccion' in d:
++                como += f", fracción {d['fraccion']:.4f} con {d['meses_usados']}"
+             print(f"{m}: enviar {d['envios']:,} de {d['clientes']:,} ({como}) | modelos {s.get('modelos', 0):.0f} s"
+                   f" | total {s['total']:.0f} s")
+         return
+diff --git a/src/churn4/dashboard.py b/src/churn4/dashboard.py
+index a6c34d2..59c457c 100644
+--- a/src/churn4/dashboard.py
++++ b/src/churn4/dashboard.py
+@@ -24,7 +24,8 @@ from . import calendario as cal
+ from . import modelos as M
+ from .almacen import Estado
+ 
+-MODELOS_AUC = ("stacking_logistico", "promedio", "v3", "v4")
++MODELOS_AUC = ("stacking_logistico", "promedio", "v3", "v4", "v5", "v6b", "promedio_general",
++               "stacking_general_temporal", "stacking_general_robusto", "stacking_general_contemporaneo")
+ NOMBRE_ESTRATEGIA = {"stacking_umbral": "stacking (umbral 2,5 %)", "stacking_tope": "stacking (tope: referencia)",
+                      "respaldo_promedio_fraccion": "promedio (respaldo)"}
+ MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+@@ -98,6 +99,16 @@ def metricas(estado: Estado, cfg: dict, hasta: int | None = None) -> pd.DataFram
+              "baja1_conocida": cal.sumar(m, 1) in crudos,
+              # tope de envíos: cuántos daba el umbral y cuántos la referencia (solo decisiones del stacking)
+              "envios_umbral": d.get("envios_umbral"), "envios_referencia": d.get("envios_referencia")}
++        if "huella_politica" in d:
++            for clave, valor in d["envios_referencias"].items():
++                f[f"envios_{clave}"] = valor
++            for clave, valor in d["envios_stacking_sombra"].items():
++                f[f"envios_stacking_{clave}"] = valor
++            ultimo_target = d.get("ultimo_target") or {}
++            f.update(ranking_referencia=d["referencias"]["ranking_referencia"],
++                     referencia_proxy=d["referencia_proxy"], target_diagnosticado=ultimo_target.get("mes"),
++                     nivel_target=ultimo_target.get("nivel"), ratio_target=ultimo_target.get("ratio"),
++                     peso_target=ultimo_target.get("peso_robusto"))
+         prev = cal.sumar(m, -1)
+         dp = _leer_json(estado.raiz / "decisiones" / f"{prev}.json")
+         if dp is not None and dp["scores"] == d["scores"]:
+@@ -120,6 +131,8 @@ def metricas(estado: Estado, cfg: dict, hasta: int | None = None) -> pd.DataFram
+                     s = estado.leer("scores", m, mod)
+                     yy = s[[col_id]].merge(et, on=col_id, how="left")["clase_ternaria"].eq("BAJA+2").to_numpy()
+                     f[f"auc_{mod}"] = auc(yy, s["score"].to_numpy())
++        if f["maduro"]:
++            f["auc_stacking_activo"] = f.get("auc_stacking_general_temporal", f.get("auc_stacking_logistico"))
+         diag = estado.leer("diagnostico", m) if estado.existe("diagnostico", m) else None
+         if diag is not None:
+             niv = diag["nivel"].value_counts()
+@@ -226,7 +239,7 @@ def grafico_ganancia(df: pd.DataFrame) -> str:
+ def grafico_auc(df: pd.DataFrame) -> str:
+     d = df[df["maduro"]]
+     meses = df["mes"].tolist()
+-    series = [("auc_stacking_logistico", "s1", "stacking"), ("auc_v3", "s2", "v3"), ("auc_v4", "s3", "v4")]
++    series = [("auc_stacking_activo", "s1", "stacking"), ("auc_v3", "s2", "v3"), ("auc_v4", "s3", "v4")]
+     vals = [v for k, _, _ in series if k in d for v in d[k].dropna()]
+     lo = math.floor((min(vals) if vals else 0.9) * 50) / 50 - 0.01
+     hi = 1.0
+@@ -375,7 +388,7 @@ def generar(estado: Estado, cfg: dict, ruta: Path, hasta: int | None = None) ->
+         df = todo
+     mad = df[df["maduro"]] if len(df) else df
+     ult = df.iloc[-1].to_dict() if len(df) else {}
+-    auc_med = mad["auc_stacking_logistico"].dropna().mean() if "auc_stacking_logistico" in mad else None
++    auc_med = mad["auc_stacking_activo"].dropna().mean() if "auc_stacking_activo" in mad else None
+     tiles = [("Último mes puntuado", _mes(int(ult["mes"])) if ult else "–"),
+              ("Clientes a contactar (último mes)", f'{_n(ult.get("envios"))} ({_pct(ult.get("pct_envios"))})'),
+              ("Ganancia realizada acumulada", _m(mad["ganancia"].sum()) if "ganancia" in mad and len(mad) else "–"),
+@@ -409,14 +422,35 @@ def generar(estado: Estado, cfg: dict, ruta: Path, hasta: int | None = None) ->
+                "PSI máx. variables", "Variable del PSI top-10", "Col. faltantes", "Col. no numéricas", "Seg."]
+     rotas_txt = "".join(f'<tr><td>{_mes(f["mes"])}</td><td class="wrap">{html.escape(f.get("lista_rotas") or "—")}</td></tr>'
+                         for f in df.to_dict("records"))
++    filas_integracion = []
++    for f in df.to_dict("records"):
++        if _v(f, "ranking_referencia") is None:
++            continue
++        valores = [_mes(f["mes"]), html.escape(str(f["ranking_referencia"])),
++                   _n(_v(f, "envios_adaptativa")), _n(_v(f, "envios_robusta")), _n(_v(f, "envios_intermedia")),
++                   _n(_v(f, "envios_umbral")), _n(_v(f, "envios_stacking_robusto")),
++                   _n(_v(f, "envios_stacking_contemporaneo")), _n(f["envios"]),
++                   _n(_v(f, "target_diagnosticado")), html.escape(str(_v(f, "nivel_target") or "–")),
++                   _n(_v(f, "ratio_target"), 3), _n(_v(f, "peso_target"), 2),
++                   *[_n(_v(f, "auc_" + mod), 4) for mod in MODELOS_AUC[4:]]]
++        filas_integracion.append("<tr>" + "".join(f"<td>{v}</td>" for v in valores) + "</tr>")
++    cab_integracion = ["Mes", "Ranking de referencia", "Adaptativa", "Robusta", "Intermedia", "Umbral temporal",
++                       "Umbral robusto (sombra)", "Umbral contemporáneo (sombra)", "Enviados", "Target diagnosticado",
++                       "Nivel", "Ratio", "Peso robusto", *["AUC " + m for m in MODELOS_AUC[4:]]]
++    bloque_integracion = ('<div class="card"><h2>Política integrada y diagnóstico al decidir</h2><p class="sub">'
++                          'Las referencias y los modelos en sombra son diagnósticos; no son envíos adicionales. '
++                          'El target diagnosticado corresponde al último mes maduro al decidir.</p><div class="scroll"><table><thead><tr>'
++                          + "".join(f"<th>{c}</th>" for c in cab_integracion) + "</tr></thead><tbody>"
++                          + "".join(filas_integracion) + "</tbody></table></div></div>") if filas_integracion else ""
+     foto = f"Foto al procesar {_mes(hasta)}: solo con lo que se sabía ese mes. " if hasta else ""
++    descripcion = ("La política integrada usa el promedio simple de respaldo y, cuando hay suficientes scores "
++                   "maduros, el umbral económico del stacking temporal. Las referencias y los otros stackings "
++                   "se informan en paralelo; no hay piso ni tope obligatorio." if filas_integracion else
++                   f'El pipeline original usa v3 y v4, stacking y tope histórico entre '
++                   f'{_n(100 * cfg["entrega"]["tope_min"])} % y {_n(100 * cfg["entrega"]["tope_max"])} %.')
+     cuerpo = f"""
+ <h1>Monitoreo del modelo de churn</h1>
+-<p class="sub">{foto}Cada mes se reentrenan v3 y v4 con los 6 meses anteriores con target conocido; el stacking
+-logístico combina sus scores y se contacta a quien tenga probabilidad de BAJA+2 de 2,5 % o más, salvo que esa
+-cantidad quede fuera de la banda del tope (entre {_n(100 * cfg["entrega"]["tope_min"])} % y
+-{_n(100 * cfg["entrega"]["tope_max"])} % de la cantidad de referencia): entonces se envía la referencia. El resultado
+-real de un mes se conoce 2 meses después: los meses recientes figuran como pendientes.</p>
++<p class="sub">{foto}{descripcion} El resultado real de un mes se conoce 2 meses después.</p>
+ <div class="tiles">{"".join(f'<div class="tile"><div class="k">{k}</div><div class="v">{v}</div></div>' for k, v in tiles)}</div>
+ <div class="grid2">
+  <div class="card"><h2>Ganancia por mes</h2><p class="sub">Con la lista enviada, contra la máxima posible con el mismo score.</p>
+@@ -440,6 +474,7 @@ asociadas a BAJA+2 en el último mes con resultado conocido.</p><div class="scro
+ {"".join(f"<th>{c}</th>" for c in cab)}</tr></thead><tbody>{"".join(filas)}</tbody></table></div></div>
+ <div class="card" style="margin-top:16px"><h2>Detalle por mes</h2><div class="scroll"><table><thead><tr>
+ {"".join(f"<th>{c}</th>" for c in cab_det)}</tr></thead><tbody>{"".join(det)}</tbody></table></div></div>
++{bloque_integracion}
+ <div class="card" style="margin-top:16px"><h2>Variables con rotura confirmada por mes</h2><div class="scroll"><table>
+ <thead><tr><th>Mes</th><th style="text-align:left">Variables</th></tr></thead><tbody>{rotas_txt}</tbody></table></div></div>
+ """
+diff --git a/src/churn4/integracion.py b/src/churn4/integracion.py
+new file mode 100644
+index 0000000..bf6be51
+--- /dev/null
++++ b/src/churn4/integracion.py
+@@ -0,0 +1,127 @@
++"""Orquestación opcional del ensamble y política de envíos desde 202001.
++
++El promedio histórico de v3/v4 es un proxy explícito durante el arranque.
++No se usa para ajustar el metamodelo. Las variantes de stacking en sombra
++no intervienen en la decisión ni permiten cambiar la configuración a posteriori.
++"""
++from __future__ import annotations
++
++import json
++import numpy as np
++
++from . import calendario as cal, produccion as P, stacking_general as S
++from . import prevalencia as PR, envios_robustos as E
++from .config import huella
++
++NOMBRE = 'promedio_general'
++
++
++def activo(cfg, mes):
++    c = cfg.get('integracion', {})
++    if not c.get('activa', False):
++        return False
++    desde = cfg['stacking_general']['desde_produccion']
++    if desde != 202001:
++        raise ValueError('La integración requiere corte de producción 202001')
++    return mes >= desde
++
++
++def verificar_config(estado, cfg):
++    """Fijar reglas y procedencia HPO antes de puntuar el primer mes nuevo."""
++    from . import modelos_extendidos as M
++    modelos = cfg['stacking_general']['modelos']
++    extras(cfg, 202001)
++    if cfg['features'].get('rezago_rotura_por_cliente', False):
++        raise ValueError('La recuperación experimental debe estar desactivada')
++    partes = {k: cfg[k] for k in ('columnas','calendario','roturas','features','lgbm_fijos',
++                                   'produccion','ganancia','respaldo','stacking_general','prevalencia','envios_robustos','integracion')}
++    partes['modelos_extendidos'] = cfg.get('modelos_extendidos', {})
++    if 'v5' in modelos or 'v5' in extras(cfg, 202001):
++        partes['longitudinal'] = M.cargar_spec(cfg)
++    partes['hpo_elegido'] = {b: P.elegido(estado, b, 202001) for b in P.BASES}
++    ruta = estado.raiz / 'integracion_config.json'
++    texto = json.dumps({'version': 1, 'huella': huella(partes), 'config': partes},
++                       indent=1, sort_keys=True, allow_nan=False)
++    if ruta.exists():
++        if json.loads(ruta.read_text()) != json.loads(texto):
++            raise RuntimeError('Configuración integrada incompatible: usar estado independiente')
++    else:
++        tmp = ruta.with_suffix('.tmp'); tmp.write_text(texto); tmp.replace(ruta)
++
++
++def extras(cfg, mes):
++    sombra = cfg.get('modelos_extendidos', {}).get('sombra', [])
++    if not activo(cfg, mes):
++        return sombra
++    modelos = cfg['stacking_general']['modelos']
++    if not set(modelos) <= {'v3','v4','v5','v6b'} or len(modelos) != len(set(modelos)) or len(modelos) < 2:
++        raise ValueError('Modelos de integración inválidos')
++    return list(dict.fromkeys([*sombra, *(b for b in modelos if b not in P.BASES)]))
++
++
++def promedio(estado, cfg, mes):
++    _, modelos, _ = S._config(cfg, 'temporal')
++    ss = [S._leer(estado, cfg, b, mes, mes) for b in modelos]
++    if any(s is None for s in ss):
++        raise RuntimeError('Faltan scores de producción para el promedio general')
++    ids = ss[0].index
++    if any(len(s) != len(ids) or not ids.isin(s.index).all() for s in ss):
++        raise ValueError('Carteras distintas en promedio general')
++    fuentes = [S._meta(estado, cfg, b, mes, mes)['huella'] for b in modelos]
++    meta = dict(modelo=NOMBRE, mes=mes, tipo='produccion', origen_decision=mes,
++                componentes=list(modelos), huella=huella('promedio_general_v1', modelos, fuentes))
++    if not P._ya_hecho(estado, NOMBRE, mes, meta):
++        P._guardar(estado, cfg, NOMBRE, mes, ids.to_numpy(),
++                   np.mean([s.reindex(ids).to_numpy() for s in ss], axis=0), meta)
++
++
++def puntuar(estado, cfg, mes):
++    if not activo(cfg, mes):
++        raise ValueError('Integración inactiva')
++    promedio(estado, cfg, mes)
++    diag = PR.registrar(estado, cfg, mes)
++    # El temporal adaptativo decide. Las otras dos variantes son diagnósticos.
++    modos = ('temporal', 'robusto', 'contemporaneo')
++    resultados = {m: S.puntuar(estado, cfg, mes, m) for m in modos}
++    return dict(activo=resultados['temporal']['activo'], modos=resultados,
++                ultimo_target=diag[-1] if diag else None)
++
++
++def decidir(estado, cfg, mes, st):
++    # No mezclar curvas de rankings distintos. Usar proxy v3/v4 hasta contar
++    # con la ventana adaptativa completa del nuevo promedio.
++    n = cfg['envios_robustos']['meses_adaptativa']
++    propios = [j for j in estado.vista(mes).meses('scores', NOMBRE)
++               if j >= cfg['stacking_general']['desde_produccion'] and cal.target_maduro(j, mes)]
++    ref = NOMBRE if len(propios) >= n else 'promedio'
++    ranking = 'stacking_general_temporal' if st['activo'] else NOMBRE
++    # No habilitar un tope sin una regla independiente validada.
++    if cfg['envios_robustos']['politica_stacking'] != 'umbral':
++        raise ValueError('Integración: solo umbral hasta validar alerta independiente')
++    d = E.decidir(estado, cfg, mes, ranking, stacking_activo=st['activo'],
++                  ranking_referencia=ref, permitir_desarrollo=(ref=='promedio'))
++    d['referencia_arranque'] = ref == 'promedio'
++    d['estrategia'] = ('general_umbral' if st['activo'] else 'general_respaldo_'+d['estrategia'])
++    d['envios_referencia'] = d['envios_referencias']['adaptativa']
++    a = d['referencias']['adaptativa']
++    d['fraccion_referencia'] = a['fraccion'] if a else None
++    d['meses_referencia'] = a['meses'] if a else []
++    d['ultimo_target'] = st['ultimo_target']
++    d['envios_stacking_sombra'] = {}
++    g = cfg['ganancia']; umbral = -g['error']/(g['acierto']-g['error'])
++    d['umbral'] = umbral if st['activo'] else None
++    for modo in ('robusto','contemporaneo'):
++        if st['modos'][modo]['activo']:
++            sc = estado.vista(mes).leer('scores', mes, 'stacking_general_'+modo)
++            d['envios_stacking_sombra'][modo] = int((sc['score'] >= umbral).sum())
++    d['huella_politica'] = huella('integracion_v1', cfg['stacking_general'], cfg['prevalencia'],
++                                 cfg['envios_robustos'], cfg['ganancia'])
++    ruta = estado.raiz / 'decisiones' / f'{mes}.json'
++    ruta.parent.mkdir(parents=True, exist_ok=True)
++    texto = json.dumps(d, indent=1, sort_keys=True, allow_nan=False)
++    if ruta.exists():
++        if json.loads(ruta.read_text()) != json.loads(texto):
++            raise RuntimeError(f'Decisión incompatible: {ruta}; usar estado independiente')
++    else:
++        tmp = ruta.with_suffix('.tmp'); tmp.write_text(texto); tmp.replace(ruta)
++    return d
+diff --git a/tests/test_integracion.py b/tests/test_integracion.py
+new file mode 100644
+index 0000000..ab346dd
+--- /dev/null
++++ b/tests/test_integracion.py
+@@ -0,0 +1,107 @@
++import json
++import numpy as np
++import pytest
++
++from churn4 import integracion as I, produccion as P, ciclo
++from churn4.config import cargar
++from test_stacking_general import caso  # noqa: F401
++
++
++@pytest.fixture
++def integrado(caso):
++    e,cfg=caso
++    cfg.update(cargar('config/envios_experimental.toml'))
++    cfg.update(cargar('config/integracion_experimental.toml'))
++    cfg['stacking_general']['modelos']=['v3','v4','v5']
++    for j in e.meses('scores','v3'):
++        P.promedio(e,cfg,j)
++    return e,cfg
++
++
++def test_opt_in_y_modelos(integrado):
++    _,cfg=integrado
++    assert not I.activo(cfg,201912)
++    assert I.extras(cfg,201912)==[]
++    assert I.extras(cfg,202001)==['v5']
++    cfg['integracion']['activa']=False
++    assert not I.activo(cfg,202005)
++
++
++def test_arranque_proxy_y_stackings(integrado):
++    e,cfg=integrado
++    for j in [202001,202002,202003,202004,202005]:
++        st=I.puntuar(e,cfg,j)
++        d=I.decidir(e,cfg,j,st)
++        if j<202005:
++            assert d['scores']==I.NOMBRE and d['referencia_proxy']
++            assert d['estrategia']=='general_respaldo_adaptativa'
++        else:
++            assert st['activo'] and d['scores']=='stacking_general_temporal'
++            assert d['referencias']['ranking_referencia']==I.NOMBRE
++            assert d['referencia_proxy'] and not d['referencia_arranque']
++        assert d['ultimo_target']['mes']<=j-2 if j%100>2 else True
++        assert I.decidir(e,cfg,j,I.puntuar(e,cfg,j))==d
++
++
++def test_futuro_no_influye(integrado):
++    e,cfg=integrado
++    d=I.decidir(e,cfg,202001,I.puntuar(e,cfg,202001))
++    e.datos['etiquetas',202001,None]['clase_ternaria']='CONTINUA'
++    assert I.decidir(e,cfg,202001,I.puntuar(e,cfg,202001))==d
++
++
++def test_no_sobrescribe(integrado):
++    e,cfg=integrado
++    st=I.puntuar(e,cfg,202001)
++    I.decidir(e,cfg,202001,st)
++    cfg['envios_robustos']['peso_intermedia_robusta']=.2
++    with pytest.raises(RuntimeError, match='Decisión incompatible'):
++        I.decidir(e,cfg,202001,st)
++
++
++def test_ciclo_entrega_y_legacy(integrado,monkeypatch,tmp_path):
++    e,cfg=integrado
++    monkeypatch.setattr(I,'verificar_config',lambda *a: None)
++    monkeypatch.setattr(ciclo,'procesar_datos',lambda *a,**k: {'segundos':{'total':0}})
++    monkeypatch.setattr(P,'desarrollo_listo',lambda *a: True)
++    monkeypatch.setattr(P,'modelo_base',lambda *a: {'segundos':{}})
++    from churn4 import modelos_extendidos as M
++    monkeypatch.setattr(M,'modelo_base',lambda *a,**k: {'segundos':{}})
++    from churn4 import dashboard
++    monkeypatch.setattr(dashboard,'generar',lambda *a,**k: (_ for _ in ()).throw(RuntimeError('mock')))
++    out=ciclo.ciclo_mensual(e,cfg,202001,tmp_path/'input.csv',tmp_path/'out',6)
++    assert out['decision']['scores']==I.NOMBRE
++    assert out['entrega']['enviar']==out['decision']['envios']
++    assert (tmp_path/'out/churn_202001.csv').exists()
++
++
++def test_dashboard_y_reporte_integrado(integrado,tmp_path):
++    from churn4 import dashboard
++    e,cfg=integrado
++    for j in [202001,202002,202003,202004,202005]:
++        I.decidir(e,cfg,j,I.puntuar(e,cfg,j))
++        P.actualizar_reporte(e,cfg,j)
++    ruta=dashboard.generar(e,cfg,tmp_path/'dashboard.html',hasta=202005)
++    html=ruta.read_text()
++    assert 'Política integrada y diagnóstico al decidir' in html
++    assert 'Umbral robusto (sombra)' in html
++    df=dashboard.metricas(e,cfg,hasta=202005)
++    assert df.iloc[-1]['target_diagnosticado']==202003
++    assert df.iloc[-1]['nivel_target']=='baja'
++    assert df.iloc[-1]['peso_target']==.25
++    assert df.iloc[-1]['ranking_referencia']==I.NOMBRE
++    assert df['maduro'].sum()==3
++    assert df.iloc[-1]['envios_stacking_robusto']>=0
++    assert dashboard.metricas(e,cfg,hasta=202002)['mes'].max()==202002
++
++
++def test_config_inmutable(integrado,monkeypatch):
++    e,cfg=integrado
++    from churn4 import modelos_extendidos as M
++    monkeypatch.setattr(M,'cargar_spec',lambda cfg: {'ventana':6})
++    monkeypatch.setattr(P,'elegido',lambda *a: {'trial':1})
++    I.verificar_config(e,cfg)
++    I.verificar_config(e,cfg)
++    cfg['produccion']['semillas']+=1
++    with pytest.raises(RuntimeError,match='Configuración integrada incompatible'):
++        I.verificar_config(e,cfg)

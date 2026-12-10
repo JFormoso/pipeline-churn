@@ -1,0 +1,11 @@
+# Fragmento: agregar a una copia de experimental.toml junto a los fragmentos
+# de stacking y envíos. El corte 202001 no admite scores de desarrollo en el stacking.
+[integracion]
+activa = true
+stacking_principal = "contemporaneo"
+
+[modelos_extendidos]
+# v5 se entrena automáticamente si aparece en stacking_general.modelos.
+# v6b queda disponible pero no se entrena salvo petición explícita.
+sombra = []
+archivo_longitudinal = "longitudinal.toml"

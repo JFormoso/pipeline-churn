@@ -1,0 +1,8 @@
+# Fragmento experimental; no altera las decisiones de producción.
+[envios_robustos]
+meses_adaptativa = 3
+meses_robusta = 3 # igual ventana para aislar ponderación; 6 es candidato no validado
+peso_intermedia_robusta = 0.5
+politica_respaldo = "adaptativa"
+politica_stacking = "umbral" # alternativa: tope_superior, solo con alerta independiente
+factor_tope = 1.5

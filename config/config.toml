@@ -1,0 +1,128 @@
+# Configuración central del pipeline churn4.
+# Todo valor que influye en una decisión está acá, con su origen temporal documentado en DECISIONES.md.
+
+[rutas]
+input = "input"
+output = "output"
+estado = "estado"
+
+[columnas]
+id = "numero_de_cliente"
+mes = "foto_mes"
+prohibidas = ["clase_ternaria"]   # la consigna: los archivos vienen sin clase; si aparece, se descarta y se avisa
+
+[calendario]
+primer_mes = 201901
+ultimo_mes_definicion = 201912     # consigna: estrategias y modelos se definen solo con 201901-201912
+primer_mes_prediccion = 201908     # alternativa C: hiperparámetros disponibles al ingresar 201908
+ventana_desde = 7                  # entrenamiento = m-7 .. m-2 (6 meses calendario)
+ventana_hasta = 2
+origen_listas_produccion = 201908  # origen de la lista de descarte congelada para la caminata
+
+[ganancia]
+acierto = 1072500     # contactar a un BAJA+2 (ya neto del costo de envío)
+error = -27500        # contactar a cualquier otro cliente
+
+[roturas]
+# Umbrales declarados antes de procesar 201901. Se evalúan con roturas sintéticas en 201901-201907.
+min_meses_referencia = 3        # con menos meses limpios, las reglas relativas solo dan "probable"
+min_denominador = 30            # mínimo de clientes en el denominador de una señal intra-cliente
+min_comparables_escala = 200    # clientes con valor distinto de cero en m y m-1 para aceptar un reescalado
+salto_ceros = 0.30              # p(cero o NA) sube >= 30 puntos sobre la referencia
+salto_na = 0.25                 # p(NA) sube >= 25 puntos
+caida_na_relativa = 0.2         # p(NA) cae a <= 20% de la referencia (posible NA reemplazado por cero)
+min_na_referencia = 0.02        # ... solo en variables con >= 2% de NA típico
+salto_nz_a_cero = 0.30          # intra-cliente: % de clientes con valor != 0 que pasan a 0, sobre la referencia
+salto_valor_a_na = 0.25         # intra-cliente: % de clientes con valor que pasan a NA, sobre la referencia
+salto_na_a_cero = 0.50          # intra-cliente: % de clientes con NA que pasan a 0, sobre la referencia
+escala_log10 = 0.9              # |log10| del cociente (poblacional o intra-cliente) que se considera cambio de escala
+escala_tolerancia = 0.15        # distancia máxima del log10 intra-cliente a una potencia de 10 para reescalar
+escala_iqr_max = 0.30           # rango intercuartílico máximo del log10 intra-cliente para reescalar
+escala_consistencia_pob = 0.30  # el log10 poblacional debe coincidir con la potencia a menos de esto
+caida_spearman = 0.50           # la correlación de rangos intra-cliente cae >= 0.5 bajo la referencia...
+min_spearman_referencia = 0.60  # ... en variables con correlación típica >= 0.6
+salto_negativos = 0.30          # p(negativos) cambia >= 30 puntos
+psi_corroboracion = 0.50        # PSI contra el mes anterior que corrobora una recodificación
+psi_drift = 0.25                # PSI contra el mes anterior que se reporta como drift
+max_ceros_legitimos = 0.01      # para pasar solo los ceros a NA, la variable debe tener < 1% de ceros típicos
+max_no_convertibles = 0.50      # > 50% de valores no numéricos en una columna = rotura confirmada
+fecha_solo_reglas_absolutas = true  # variables de fecha relativa: las reglas relativas solo dan "probable"
+                                    # (decidido con fultimo_cierre de 201907, antes de la evaluación)
+
+[features]
+lags = [1, 2]
+rotura_mes_actual = "ultimo_valido"   # "na" o "ultimo_valido": valor de la variable anulada en el propio mes
+rezago_rotura_max_atras = 2     # variable anulada en el mes del rezago: se toma el último mes válido (hasta 2 atrás)
+# descarte por estabilidad, calculado en cada origen con estadísticas de meses <= origen (sin target)
+descarte_min_pares = 6
+descarte_cambio_mediana = 0.5
+descarte_frac_pares = 0.5
+
+[features.variantes.v3]
+rankear = false
+
+[features.variantes.v4]
+rankear = true        # percentil dentro del mes de las variables de monto (regla por nombre, sin datos)
+
+[hpo]
+# Alternativa C: una sola búsqueda con la información disponible al ingresar 201908.
+origen = 201908
+folds = [
+  { entrenar = [201901, 201902, 201903], validar = 201905 },
+  { entrenar = [201901, 201902, 201903, 201904], validar = 201906 },
+]
+semilla_base = 100019
+semillas_por_trial = 5          # se promedian las curvas de ganancia de las semillas (acordado: 5)
+trials = 40                     # trials de la etapa 2 por modelo (acordado: 40)
+max_rondas = 1500
+paciencia = 150                 # corta un fold cuando la ganancia suavizada no mejora (son meses de validación)
+suavizado_arboles = 25          # promedio móvil de la curva media para elegir la cantidad de árboles
+ventana_ganancia_frac = 0.015   # ancho de la ventana de suavizado de la curva de ganancia (fracción de clientes)
+tolerancia_ganancia = 2_000_000 # entre las configuraciones a menos de esto de la mejor, la más barata
+opciones_baja1 = ["negativo", "excluido", "positivo_0.25", "positivo_0.5", "positivo_1"]
+learning_rate = [0.015, 0.1]
+num_leaves = [16, 512]
+min_data_frac = [0.0001, 0.01]  # min_data_in_leaf = fracción de las filas de entrenamiento
+feature_fraction = [0.2, 0.8]
+bagging_fraction = [0.5, 1.0]
+
+[lgbm_fijos]
+objective = "binary"
+metric = "None"
+boosting = "gbdt"
+max_bin = 31
+feature_pre_filter = false
+bagging_freq = 1
+verbosity = -1
+
+[produccion]
+# v3 y v4 cada mes con la configuración fija de la búsqueda (elegido.json); árboles = los elegidos.
+semilla_base = 200003
+semillas = 2                    # comparado con 1 y 5 en la caminata 201908-202005: 5 no mejoró el promedio
+
+[stacking]
+# Logística sobre logits de v3 y v4 en j, j-1, j-2. Decide el envío.
+rezagos = [1, 2]
+max_meses = 6
+min_meses = 3                   # activo desde 201912 si la caminata arranca en 201908
+lambda_por_fila = 1e-4          # L2 = 1e-4 x filas, fijo
+
+[entrega]
+umbral = 0.025                  # se envía a quien tenga p(BAJA+2) >= 27.500 / (1.072.500 + 27.500)
+# Tope de envíos. El umbral supone que la escala del stacking del mes es la de los meses de entrenamiento; si el
+# archivo del mes viene corrido, la cantidad que da el umbral se hunde o se dispara. Se la compara con la cantidad
+# de referencia (la fracción del [respaldo], que solo depende del orden): fuera de [tope_min, tope_max] x referencia
+# se envía la referencia. Banda declarada a priori, sin mirar resultados; fijarla antes del aula.
+tope_min = 0.5
+tope_max = 1.5
+
+[respaldo]
+# Solo mientras el stacking no está activo (201908-201911): promedio de v3 y v4 con la fracción que maximiza la
+# suma de las curvas de ganancia de los últimos `meses` meses maduros (201905-06 con scores de desarrollo).
+meses = 3
+paso = 0.0005
+max_fraccion = 0.15
+suavizado_puntos = 9
+
+[dashboard]
+desde = 202001                  # primer mes que muestra el dashboard (output/dashboard.html y output/monitoreo.csv)

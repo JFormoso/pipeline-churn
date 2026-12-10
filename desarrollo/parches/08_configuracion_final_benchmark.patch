@@ -1,0 +1,586 @@
+diff --git a/benchmark_final_2019.py b/benchmark_final_2019.py
+new file mode 100644
+index 0000000..0e424ae
+--- /dev/null
++++ b/benchmark_final_2019.py
+@@ -0,0 +1,219 @@
++#!/usr/bin/env python3
++"""Benchmark retrospectivo aislado, exclusivamente 2019.
++Ciclo completo legacy + v5 en copia descartable; costo de stacking general
++medido por separado con scores retrospectivos, nunca para producción.
++Exporta solo agregados. Ejecutar desde la raíz del repositorio.
++"""
++from __future__ import annotations
++import argparse
++import gc
++import json
++from pathlib import Path
++import resource
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++
++import numpy as np
++import pandas as pd
++from churn4 import calendario as cal, ciclo, produccion as P
++from churn4 import stacking_general as S, prevalencia as PR, envios_robustos as E
++from churn4.almacen import Estado
++from churn4.config import cargar
++
++MESES = (201908, 201909, 201910, 201911, 201912)
++MODELOS = ('v3','v4','v5')
++HIST = (201905,201906,201908,201909,201910)
++
++
++def clonar_archivo(src, dst):
++    dst.parent.mkdir(parents=True, exist_ok=True)
++    # APFS: copy-on-write. Nunca enlaces duros ni simbólicos al estado fuente.
++    if sys.platform == 'darwin':
++        r = subprocess.run(['cp','-c',str(src),str(dst)], capture_output=True)
++        if r.returncode == 0:
++            return
++    shutil.copy2(src,dst)
++
++
++def snapshot(fuente, destino, mes, cfg):
++    previo = cal.sumar(mes,-1)
++    # Solo la historia disponible al cierre del mes previo. No copiar reportes
++    # agregados, decisiones futuras, ni longitudinales de otros experimentos.
++    for sub in ('crudo','etiquetas','estadisticas','diagnostico','tratado','features',
++                'esquema','hpo','scores','decisiones','logs'):
++        for p in (fuente/sub).rglob('*'):
++            if not p.is_file() or p.is_symlink():
++                continue
++            rel=p.relative_to(fuente)
++            if sub=='features' and len(rel.parts)>2 and '_o' in rel.parts[1] and int(rel.parts[1].split('_o')[1].split('_')[0])>mes:
++                continue
++            if sub=='features' and p.name=='lista_descarte.json':
++                # Metadata de listas: reconstruir si se necesita.
++                continue
++            if sub not in ('esquema','hpo'):
++                # logs se recrean; los de ingesta históricos son útiles al tablero.
++                import re
++                fechas=re.findall(r'(?<!\d)20\d{4}(?!\d)',p.stem)
++                if len(fechas)!=1:
++                    continue
++                j=int(fechas[0])
++                if j>previo or (sub=='etiquetas' and not cal.target_maduro(j,previo)):
++                    continue
++            clonar_archivo(p,destino/rel)
++    e=Estado(destino)
++    if e.meses('crudo')[-1]!=previo or not P.desarrollo_listo(e,cfg):
++        raise RuntimeError('Snapshot incompleto: falta historia o scores de desarrollo')
++    return e
++
++
++def score(estado, modelo, mes, col):
++    d=P.leer_scores(estado,modelo,mes)
++    if d is None or not d[col].is_unique or d[col].isna().any() or not np.isfinite(d.score).all():
++        raise ValueError(f'Score inválido: {modelo} {mes}')
++    return d.set_index(col).score
++
++
++def panel(f, v5, mes, col, actual=None):
++    ss=[score(f,b,mes,col) for b in ('v3','v4')]+[score(v5,'v5_original',mes,col)] if actual is None else [score(actual,b,mes,col) for b in MODELOS]
++    ids=ss[0].index
++    if any(len(s)!=len(ids) or not ids.isin(s.index).all() for s in ss):
++        raise ValueError('Carteras distintas')
++    return pd.concat([s.reindex(ids).rename(b) for s,b in zip(ss,MODELOS)],axis=1)
++
++
++def y_alineado(f,mes,origen,ids,col):
++    et=f.vista(origen).etiquetas(mes)
++    if (not et[col].is_unique or len(et)!=len(ids) or not et[col].isin(ids).all()
++            or not et.madura_en.eq(cal.mes_madurez(mes)).all() or not et.clase_ternaria.isin(PR.CLASES).all()):
++        raise ValueError('Etiquetas desalineadas')
++    return et.set_index(col).clase_ternaria.reindex(ids).eq('BAJA+2').to_numpy(int)
++
++
++def comparar(f,v5,estado,cfg,mes):
++    if not cal.target_maduro(mes,201912):
++        return None
++    col=cfg['columnas']['id']; g=cfg['ganancia']
++    for b in MODELOS:
++        st,n=(v5,'v5_original') if b=='v5' else (f,b)
++        ref=json.loads(P._ruta_meta(st,n,mes).read_text())
++        nuevo=json.loads(P._ruta_meta(estado,b,mes).read_text())
++        if ref['semillas']!=P.semillas(cfg)[:1] or any(ref[k]!=nuevo[k] for k in ('params','arboles','opcion_baja1','meses_entrenamiento','origen_lista')):
++            raise ValueError(f'Control de una semilla incompatible: {b} {mes}')
++    uno=panel(f,v5,mes,col).mean(axis=1)
++    tres=panel(f,v5,mes,col,actual=estado).mean(axis=1).reindex(uno.index)
++    if tres.isna().any(): raise ValueError('Cartera distinta del control')
++    y=y_alineado(f,mes,201912,uno.index,col)
++    filas={}
++    for nombre,s in [('una',uno),('tres',tres)]:
++        orden=np.argsort(-s.to_numpy(),kind='stable')
++        curva=np.r_[0.,np.cumsum(np.where(y[orden],g['acierto'],g['error']))]
++        filas[nombre]={'max_retro':float(curva.max()),'score_medio':float(s.mean()),
++                       **{f'ganancia_top_{p:g}pct':float(curva[round(p/100*len(y))]) for p in (1,2,2.5,3,4,5)}}
++    return {'clientes':len(y),'baja2':int(y.sum()),'spearman':float(uno.rank().corr(tres.rank())),**filas}
++
++
++def medir_meta(f,v5,estado,cfg,mes):
++    """Costo del ajuste y predicción de las cuatro variantes sobre historia real.
++    Diagnóstico retrospectivo: no guardar scores, no alterar cortes de producción.
++    Los scores históricos son de una semilla y el actual de tres; solo se mide tiempo.
++    """
++    t0=time.perf_counter(); col=cfg['columnas']['id']
++    hist=[j for j in HIST if cal.target_maduro(j,mes)]
++    p={j:panel(f,v5,j,col) for j in hist}
++    p[mes]=panel(f,v5,mes,col,actual=estado)
++    ys={j:y_alineado(f,j,mes,p[j].index,col) for j in hist}
++    diag=PR.diagnosticar(estado,cfg,mes)
++    pesos={r['mes']:r['peso_robusto'] for r in diag}
++    # Para medir ambos modos temporales, mismos rezagos e indicadores que S.matriz.
++    def matriz(j,rez):
++        a=p[j]; cols=[S._logit(a[b]) for b in MODELOS]
++        l0=list(cols)
++        for k in rez:
++            prev=p.get(cal.sumar(j,-k))
++            for i,b in enumerate(MODELOS):
++                v=prev[b].reindex(a.index).to_numpy() if prev is not None else np.full(len(a),np.nan)
++                falta=np.isnan(v)
++                cols.extend([np.where(falta,l0[i],S._logit(np.where(falta,.5,v))),falta.astype(float)])
++        return np.column_stack(cols)
++    tiempos={}
++    for modo in ('contemporaneo','contemporaneo_robusto','temporal','robusto'):
++        start=time.perf_counter()
++        rez=[] if modo.startswith('contemporaneo') else cfg['stacking_general']['rezagos']
++        X=np.vstack([matriz(j,rez) for j in hist]); y=np.concatenate([ys[j] for j in hist])
++        w=np.concatenate([np.full(len(ys[j]),pesos.get(j,1.) if modo in S.MODOS_ROBUSTOS else 1.) for j in hist])
++        coef,mu,sd,_=S.ajustar(X,y,w,cfg['stacking_general']['lambda_por_fila'])
++        pred=S._sigmoid(coef[0]+((matriz(mes,rez)-mu)/sd)@coef[1:])
++        if not np.isfinite(pred).all(): raise RuntimeError('Predicción meta no finita')
++        tiempos[modo]=round(time.perf_counter()-start,3)
++        del X,y,w,pred
++        gc.collect()
++    # Medir también las referencias y diagnóstico de prevalencia del mes.
++    E.referencias(estado,cfg,mes,'promedio',permitir_desarrollo=True)
++    return {'meses':hist,'filas':sum(map(len,ys.values())), 'segundos_modos':tiempos,
++            'total':round(time.perf_counter()-t0,3)}
++
++
++def ejecutar(a):
++    cfg=cargar(a.config)
++    cfg['produccion']['semillas']=3
++    cfg['integracion']['activa']=False  # nunca cambiar el corte de producción
++    cfg['modelos_extendidos']['sombra']=['v5']
++    if cfg['features'].get('rezago_rotura_por_cliente',False): raise ValueError('Recuperación experimental activa')
++    fuente=Path(a.original).resolve(); v5=Path(a.v5).resolve()
++    if not fuente.is_dir() or not v5.is_dir(): raise FileNotFoundError('Faltan estados experimentales')
++    entrada=Path(a.input).resolve() if a.input else fuente.parent/'input'
++    archivo=entrada/f'{a.mes}.csv'
++    if not archivo.is_file(): raise FileNotFoundError(f'{archivo}; indicar --input con la carpeta de CSV originales')
++    salida=Path(a.destino).resolve()
++    if salida==fuente or fuente in salida.parents or salida==v5 or v5 in salida.parents:
++        raise ValueError('Destino no puede estar dentro de un estado fuente')
++    salida.mkdir(parents=True,exist_ok=True)
++    reporte=salida/f'{a.mes}_h{a.hilos}.json'
++    if reporte.exists(): raise FileExistsError(f'{reporte}; elegir otro --destino para repetir')
++    # Estado() sobre fuentes existentes crea directorios estándar si faltan;
++    # exigirlos previamente para que las fuentes permanezcan intactas.
++    for r in (fuente,v5):
++        if not all((r/s).is_dir() for s in Estado.SUBS): raise ValueError(f'Estado incompleto {r}')
++    f,v=Estado(fuente),Estado(v5)
++    with tempfile.TemporaryDirectory(prefix='churn_benchmark_',dir=salida) as tmp:
++        tmp=Path(tmp)
++        print(f'Preparando snapshot hasta {cal.sumar(a.mes,-1)} (fuera del cronómetro)',flush=True)
++        e=snapshot(fuente,tmp/'estado',a.mes,cfg)
++        print(f'{a.mes}: ciclo retrospectivo, 3 semillas, {a.hilos} hilos',flush=True)
++        start=time.perf_counter()
++        out=ciclo.ciclo_mensual(e,cfg,a.mes,archivo,tmp/'output',a.hilos)
++        ciclo_s=time.perf_counter()-start
++        if not out['dashboard'] or any(r['reutilizado'] for r in out['modelos'].values()) or set(out['modelos'])!=set(MODELOS):
++            raise RuntimeError('Benchmark incompleto o reutilización inesperada')
++        for b in MODELOS:
++            meta=json.loads(P._ruta_meta(e,b,a.mes).read_text())
++            if meta['semillas']!=P.semillas(cfg): raise RuntimeError('Semillas incorrectas')
++        print(f'Ciclo: {ciclo_s:.1f} s. Midiendo las cuatro variantes del stacking por separado',flush=True)
++        extra=medir_meta(f,v,e,cfg,a.mes)
++        calidad=comparar(f,v,e,cfg,a.mes)
++        # ru_maxrss: bytes macOS, KiB Linux. Pico del proceso, no RAM de todo el sistema.
++        rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*(1 if sys.platform=='darwin' else 1024)
++        total=ciclo_s+extra['total']
++        resultado={'mes':a.mes,'hilos':a.hilos,'semillas':P.semillas(cfg),
++                   'ciclo_legacy_mas_v5_s':round(ciclo_s,3),'etapas_ciclo':out['segundos'],
++                   'meta_retrospectivo':extra,'estimacion_conservadora_s':round(total,3),
++                   'margen_sobre_900_s':round(900-total,3),'rss_pico_proceso_gib':round(rss/2**30,3),
++                   'calidad_a_igual_fraccion':calidad,'advertencia':'Proxy: ciclo legacy + v5, más ajuste retrospectivo de cuatro stackings; no es ciclo integrado 2020. No se guardan scores.'}
++        reporte.write_text(json.dumps(resultado,indent=2,allow_nan=False))
++        print(json.dumps(resultado,indent=2,allow_nan=False),flush=True)
++    print(f'Resultado agregado: {reporte}',flush=True)
++
++
++if __name__=='__main__':
++    ap=argparse.ArgumentParser(description=__doc__)
++    ap.add_argument('--mes',type=int,choices=MESES,default=201910)
++    ap.add_argument('--hilos',type=int,choices=(6,8),required=True)
++    ap.add_argument('--config',default='config/candidato_final.toml')
++    ap.add_argument('--original',default='../experimentos/00_original/estado')
++    ap.add_argument('--v5',default='../experimentos/02_longitudinal/estado')
++    ap.add_argument('--input',help='Carpeta de CSV originales (por defecto 00_original/input)')
++    ap.add_argument('--destino',default='../experimentos/benchmark_final_2019')
++    ejecutar(ap.parse_args())
+diff --git a/config/integracion_experimental.toml b/config/integracion_experimental.toml
+index fb74444..bc5b8de 100644
+--- a/config/integracion_experimental.toml
++++ b/config/integracion_experimental.toml
+@@ -2,6 +2,7 @@
+ # de stacking y envíos. El corte 202001 no admite scores de desarrollo en el stacking.
+ [integracion]
+ activa = true
++stacking_principal = "contemporaneo"
+ 
+ [modelos_extendidos]
+ # v5 se entrena automáticamente si aparece en stacking_general.modelos.
+diff --git a/preparar_config_final.py b/preparar_config_final.py
+new file mode 100644
+index 0000000..a9792cf
+--- /dev/null
++++ b/preparar_config_final.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++"""Construye una configuración candidata/final a partir de los fragmentos locales.
++No modifica configuraciones existentes ni inicia la caminata.
++"""
++import argparse
++import re
++import tomllib
++from pathlib import Path
++
++
++def preparar(base, salida, hilos=None):
++    carpeta=Path(base).resolve().parent
++    fragmentos=[Path(base),*(carpeta/n for n in ('stacking_experimental.toml','envios_experimental.toml','integracion_experimental.toml'))]
++    texto='\n\n'.join(p.read_text().rstrip() for p in fragmentos)+'\n'
++    # Sustituir exclusivamente semillas dentro de [produccion], no HPO.
++    pat=r'(?ms)(^\[produccion\][^\S\n]*\n)(.*?)(?=^\[|\Z)'
++    m=re.search(pat,texto)
++    if not m: raise ValueError('Falta [produccion]')
++    bloque,n=re.subn(r'(?m)^semillas\s*=\s*\d+[^\n]*$', 'semillas = 3  # ensamble fijo por modelo', m[2])
++    if n!=1: raise ValueError('Se esperaba una sola clave semillas')
++    texto=texto[:m.start(2)]+bloque+texto[m.end(2):]
++    if hilos is not None:
++        texto=texto.replace('[integracion]\n','[integracion]\nhilos = '+str(hilos)+'\n',1)
++    cfg=tomllib.loads(texto)
++    if (cfg['produccion']['semillas']!=3 or not cfg['integracion']['activa'] or
++            cfg['integracion']['stacking_principal']!='contemporaneo' or
++            cfg['stacking_general']['modelos']!=['v3','v4','v5'] or
++            cfg['stacking_general']['desde_produccion']!=202001 or
++            cfg['modelos_extendidos']['sombra'] or
++            cfg['features'].get('rezago_rotura_por_cliente',False) or
++            cfg['envios_robustos']['politica_stacking']!='umbral' or
++            cfg['envios_robustos']['politica_respaldo']!='adaptativa'):
++        raise ValueError('Configuración distinta de las decisiones acordadas')
++    if cfg['integracion'].get('hilos')!=hilos: raise ValueError('Hilos no fijados correctamente')
++    salida=Path(salida)
++    if salida.resolve().parent!=carpeta: raise ValueError('Guardar junto a longitudinal.toml')
++    with salida.open('x') as f: f.write(texto)
++    print(f'{salida}: 3 semillas, contemporáneo principal, hilos {hilos or "pendientes"}')
++
++if __name__=='__main__':
++    ap=argparse.ArgumentParser(description=__doc__)
++    ap.add_argument('--base',default='config/experimental.toml')
++    ap.add_argument('--salida',default='config/candidato_final.toml')
++    ap.add_argument('--hilos',type=int,choices=(6,8))
++    a=ap.parse_args(); preparar(a.base,a.salida,a.hilos)
+diff --git a/src/churn4/ciclo.py b/src/churn4/ciclo.py
+index 164eeb2..757040d 100644
+--- a/src/churn4/ciclo.py
++++ b/src/churn4/ciclo.py
+@@ -65,6 +65,11 @@ def ciclo_mensual(estado: Estado, cfg: dict, mes: int, ruta_input: Path, carpeta
+     Lo ya guardado (datos tratados, scores, decisiones) se reutiliza sin recalcular."""
+     from . import produccion as P, stacking, integracion as I
+     if I.activo(cfg, mes):
++        fijados = cfg['integracion'].get('hilos')
++        if fijados is not None:
++            if type(fijados) is not int or fijados < 1 or (hilos is not None and hilos != fijados):
++                raise ValueError('Cantidad de hilos incompatible con la configuración integrada')
++            hilos = fijados
+         I.verificar_config(estado, cfg)
+     t0 = time.perf_counter()
+     info = procesar_datos(estado, cfg, mes, ruta_input)
+diff --git a/src/churn4/dashboard.py b/src/churn4/dashboard.py
+index 59c457c..d5d9d8d 100644
+--- a/src/churn4/dashboard.py
++++ b/src/churn4/dashboard.py
+@@ -25,7 +25,7 @@ from . import modelos as M
+ from .almacen import Estado
+ 
+ MODELOS_AUC = ("stacking_logistico", "promedio", "v3", "v4", "v5", "v6b", "promedio_general",
+-               "stacking_general_temporal", "stacking_general_robusto", "stacking_general_contemporaneo")
++               "stacking_general_temporal", "stacking_general_robusto", "stacking_general_contemporaneo", "stacking_general_contemporaneo_robusto")
+ NOMBRE_ESTRATEGIA = {"stacking_umbral": "stacking (umbral 2,5 %)", "stacking_tope": "stacking (tope: referencia)",
+                      "respaldo_promedio_fraccion": "promedio (respaldo)"}
+ MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+@@ -105,7 +105,7 @@ def metricas(estado: Estado, cfg: dict, hasta: int | None = None) -> pd.DataFram
+             for clave, valor in d["envios_stacking_sombra"].items():
+                 f[f"envios_stacking_{clave}"] = valor
+             ultimo_target = d.get("ultimo_target") or {}
+-            f.update(ranking_referencia=d["referencias"]["ranking_referencia"],
++            f.update(stacking_principal=d.get("stacking_principal", "temporal"), ranking_referencia=d["referencias"]["ranking_referencia"],
+                      referencia_proxy=d["referencia_proxy"], target_diagnosticado=ultimo_target.get("mes"),
+                      nivel_target=ultimo_target.get("nivel"), ratio_target=ultimo_target.get("ratio"),
+                      peso_target=ultimo_target.get("peso_robusto"))
+@@ -132,7 +132,7 @@ def metricas(estado: Estado, cfg: dict, hasta: int | None = None) -> pd.DataFram
+                     yy = s[[col_id]].merge(et, on=col_id, how="left")["clase_ternaria"].eq("BAJA+2").to_numpy()
+                     f[f"auc_{mod}"] = auc(yy, s["score"].to_numpy())
+         if f["maduro"]:
+-            f["auc_stacking_activo"] = f.get("auc_stacking_general_temporal", f.get("auc_stacking_logistico"))
++            f["auc_stacking_activo"] = f.get("auc_" + d["scores"]) if d["scores"].startswith("stacking") else None
+         diag = estado.leer("diagnostico", m) if estado.existe("diagnostico", m) else None
+         if diag is not None:
+             niv = diag["nivel"].value_counts()
+@@ -426,16 +426,18 @@ def generar(estado: Estado, cfg: dict, ruta: Path, hasta: int | None = None) ->
+     for f in df.to_dict("records"):
+         if _v(f, "ranking_referencia") is None:
+             continue
+-        valores = [_mes(f["mes"]), html.escape(str(f["ranking_referencia"])),
++        valores = [_mes(f["mes"]), html.escape(str(f["ranking_referencia"])), html.escape(str(f["stacking_principal"])),
+                    _n(_v(f, "envios_adaptativa")), _n(_v(f, "envios_robusta")), _n(_v(f, "envios_intermedia")),
+                    _n(_v(f, "envios_umbral")), _n(_v(f, "envios_stacking_robusto")),
+-                   _n(_v(f, "envios_stacking_contemporaneo")), _n(f["envios"]),
++                   _n(_v(f, "envios_stacking_contemporaneo")), _n(_v(f, "envios_stacking_temporal")),
++                   _n(_v(f, "envios_stacking_contemporaneo_robusto")), _n(f["envios"]),
+                    _n(_v(f, "target_diagnosticado")), html.escape(str(_v(f, "nivel_target") or "–")),
+                    _n(_v(f, "ratio_target"), 3), _n(_v(f, "peso_target"), 2),
+                    *[_n(_v(f, "auc_" + mod), 4) for mod in MODELOS_AUC[4:]]]
+         filas_integracion.append("<tr>" + "".join(f"<td>{v}</td>" for v in valores) + "</tr>")
+-    cab_integracion = ["Mes", "Ranking de referencia", "Adaptativa", "Robusta", "Intermedia", "Umbral temporal",
+-                       "Umbral robusto (sombra)", "Umbral contemporáneo (sombra)", "Enviados", "Target diagnosticado",
++    cab_integracion = ["Mes", "Ranking de referencia", "Stacking principal", "Adaptativa", "Robusta", "Intermedia", "Umbral principal",
++                       "Umbral robusto (sombra)", "Umbral contemporáneo (sombra)", "Umbral temporal (sombra)",
++                       "Umbral contemporáneo robusto (sombra)", "Enviados", "Target diagnosticado",
+                        "Nivel", "Ratio", "Peso robusto", *["AUC " + m for m in MODELOS_AUC[4:]]]
+     bloque_integracion = ('<div class="card"><h2>Política integrada y diagnóstico al decidir</h2><p class="sub">'
+                           'Las referencias y los modelos en sombra son diagnósticos; no son envíos adicionales. '
+@@ -444,7 +446,7 @@ def generar(estado: Estado, cfg: dict, ruta: Path, hasta: int | None = None) ->
+                           + "".join(filas_integracion) + "</tbody></table></div></div>") if filas_integracion else ""
+     foto = f"Foto al procesar {_mes(hasta)}: solo con lo que se sabía ese mes. " if hasta else ""
+     descripcion = ("La política integrada usa el promedio simple de respaldo y, cuando hay suficientes scores "
+-                   "maduros, el umbral económico del stacking temporal. Las referencias y los otros stackings "
++                   "maduros, el umbral económico del stacking principal configurado. Las referencias y los otros stackings "
+                    "se informan en paralelo; no hay piso ni tope obligatorio." if filas_integracion else
+                    f'El pipeline original usa v3 y v4, stacking y tope histórico entre '
+                    f'{_n(100 * cfg["entrega"]["tope_min"])} % y {_n(100 * cfg["entrega"]["tope_max"])} %.')
+diff --git a/src/churn4/integracion.py b/src/churn4/integracion.py
+index bf6be51..491d409 100644
+--- a/src/churn4/integracion.py
++++ b/src/churn4/integracion.py
+@@ -15,6 +15,13 @@ from .config import huella
+ 
+ NOMBRE = 'promedio_general'
+ 
++def principal(cfg):
++    modo = cfg.get('integracion', {}).get('stacking_principal', 'temporal')
++    if modo not in ('contemporaneo', 'temporal'):
++        raise ValueError('Stacking principal debe ser adaptativo: contemporaneo o temporal')
++    return modo
++
++
+ 
+ def activo(cfg, mes):
+     c = cfg.get('integracion', {})
+@@ -31,6 +38,9 @@ def verificar_config(estado, cfg):
+     from . import modelos_extendidos as M
+     modelos = cfg['stacking_general']['modelos']
+     extras(cfg, 202001)
++    principal(cfg)
++    if type(cfg['produccion']['semillas']) is not int or cfg['produccion']['semillas'] < 1:
++        raise ValueError('Cantidad de semillas inválida')
+     if cfg['features'].get('rezago_rotura_por_cliente', False):
+         raise ValueError('La recuperación experimental debe estar desactivada')
+     partes = {k: cfg[k] for k in ('columnas','calendario','roturas','features','lgbm_fijos',
+@@ -80,10 +90,11 @@ def puntuar(estado, cfg, mes):
+         raise ValueError('Integración inactiva')
+     promedio(estado, cfg, mes)
+     diag = PR.registrar(estado, cfg, mes)
+-    # El temporal adaptativo decide. Las otras dos variantes son diagnósticos.
+-    modos = ('temporal', 'robusto', 'contemporaneo')
++    # Las variantes en sombra no intervienen en el envío.
++    modo_principal = principal(cfg)
++    modos = ('contemporaneo', 'contemporaneo_robusto', 'temporal', 'robusto')
+     resultados = {m: S.puntuar(estado, cfg, mes, m) for m in modos}
+-    return dict(activo=resultados['temporal']['activo'], modos=resultados,
++    return dict(activo=resultados[modo_principal]['activo'], principal=modo_principal, modos=resultados,
+                 ultimo_target=diag[-1] if diag else None)
+ 
+ 
+@@ -94,7 +105,10 @@ def decidir(estado, cfg, mes, st):
+     propios = [j for j in estado.vista(mes).meses('scores', NOMBRE)
+                if j >= cfg['stacking_general']['desde_produccion'] and cal.target_maduro(j, mes)]
+     ref = NOMBRE if len(propios) >= n else 'promedio'
+-    ranking = 'stacking_general_temporal' if st['activo'] else NOMBRE
++    modo_principal = principal(cfg)
++    if st['principal'] != modo_principal:
++        raise ValueError('Stacking principal incompatible con la decisión')
++    ranking = 'stacking_general_'+modo_principal if st['activo'] else NOMBRE
+     # No habilitar un tope sin una regla independiente validada.
+     if cfg['envios_robustos']['politica_stacking'] != 'umbral':
+         raise ValueError('Integración: solo umbral hasta validar alerta independiente')
+@@ -107,14 +121,15 @@ def decidir(estado, cfg, mes, st):
+     d['fraccion_referencia'] = a['fraccion'] if a else None
+     d['meses_referencia'] = a['meses'] if a else []
+     d['ultimo_target'] = st['ultimo_target']
++    d['stacking_principal'] = modo_principal
+     d['envios_stacking_sombra'] = {}
+     g = cfg['ganancia']; umbral = -g['error']/(g['acierto']-g['error'])
+     d['umbral'] = umbral if st['activo'] else None
+-    for modo in ('robusto','contemporaneo'):
+-        if st['modos'][modo]['activo']:
++    for modo in st['modos']:
++        if modo != modo_principal and st['modos'][modo]['activo']:
+             sc = estado.vista(mes).leer('scores', mes, 'stacking_general_'+modo)
+             d['envios_stacking_sombra'][modo] = int((sc['score'] >= umbral).sum())
+-    d['huella_politica'] = huella('integracion_v1', cfg['stacking_general'], cfg['prevalencia'],
++    d['huella_politica'] = huella('integracion_v2', cfg['integracion'], cfg['stacking_general'], cfg['prevalencia'],
+                                  cfg['envios_robustos'], cfg['ganancia'])
+     ruta = estado.raiz / 'decisiones' / f'{mes}.json'
+     ruta.parent.mkdir(parents=True, exist_ok=True)
+diff --git a/src/churn4/stacking_general.py b/src/churn4/stacking_general.py
+index a80244c..24bf502 100644
+--- a/src/churn4/stacking_general.py
++++ b/src/churn4/stacking_general.py
+@@ -15,7 +15,8 @@ from . import produccion as P
+ from .almacen import FugaTemporal
+ from .config import huella
+ 
+-MODOS = {"contemporaneo", "temporal", "robusto"}
++MODOS = {"contemporaneo", "temporal", "robusto", "contemporaneo_robusto"}
++MODOS_ROBUSTOS = {"robusto", "contemporaneo_robusto"}
+ 
+ 
+ def _config(cfg, modo):
+@@ -29,7 +30,7 @@ def _config(cfg, modo):
+             or len(set(s["rezagos"])) != len(s["rezagos"])):
+         raise ValueError("configuración de stacking_general inválida")
+     cal.a_indice(s["desde_produccion"])
+-    return s, modelos, [] if modo == "contemporaneo" else s["rezagos"]
++    return s, modelos, [] if modo.startswith("contemporaneo") else s["rezagos"]
+ 
+ 
+ def _meta(estado, cfg, b, j, origen):
+@@ -153,14 +154,14 @@ def puntuar(estado, cfg, mes, modo="temporal"):
+     base = {"estrategia": nombre, "meses": meses}
+     if len(meses) < s["min_meses"]:
+         return {**base, "activo": False, "motivo": "meses_insuficientes"}
+-    diag = prevalencia.diagnosticar(estado, cfg, mes) if modo == "robusto" else []
++    diag = prevalencia.diagnosticar(estado, cfg, mes) if modo in MODOS_ROBUSTOS else []
+     por_mes = {r["mes"]: r["peso_robusto"] for r in diag}
+     pesos = {j: por_mes.get(j, 1.) for j in meses}
+     # Registrar también los scores usados como rezagos (incluidos los ausentes).
+     origenes = sorted({cal.sumar(j, -k) for j in [*meses, mes] for k in [0, *rez]})
+     fuentes = [(b, j, _meta(estado, cfg, b, j, mes)) for b in modelos for j in origenes]
+     firma = huella("stacking_general_v1", s, modo, meses, pesos, fuentes,
+-                   cfg.get("prevalencia") if modo == "robusto" else None)
++                   cfg.get("prevalencia") if modo in MODOS_ROBUSTOS else None)
+     meta = {"estrategia": nombre, "mes": mes, "tipo": "produccion", "huella": firma,
+             "modelos": list(modelos), "meses_entrenamiento": meses, "rezagos": rez,
+             "pesos_mes": pesos, "desde_produccion": s["desde_produccion"],
+diff --git a/tests/test_benchmark_final.py b/tests/test_benchmark_final.py
+new file mode 100644
+index 0000000..5a34d4a
+--- /dev/null
++++ b/tests/test_benchmark_final.py
+@@ -0,0 +1,50 @@
++import importlib.util
++from pathlib import Path
++import shutil
++import tomllib
++import pytest
++from churn4.config import RAIZ, cargar
++from churn4 import ciclo
++
++
++def importar(nombre):
++    spec=importlib.util.spec_from_file_location(nombre,RAIZ/(nombre+'.py'))
++    m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
++    return m
++
++
++def test_preparar_config(tmp_path):
++    mod=importar('preparar_config_final')
++    for f in ('config.toml','stacking_experimental.toml','envios_experimental.toml','integracion_experimental.toml'):
++        shutil.copy(RAIZ/'config'/f,tmp_path/f)
++    base=tmp_path/'config.toml'; out=tmp_path/'final.toml'
++    mod.preparar(base,out,8)
++    cfg=cargar(out)
++    assert cfg['produccion']['semillas']==3 and cfg['hpo']==cargar(base)['hpo']
++    assert cfg['integracion']['hilos']==8 and cfg['integracion']['stacking_principal']=='contemporaneo'
++    with pytest.raises(FileExistsError): mod.preparar(base,out,6)
++    assert cargar(out)==cfg
++
++
++def test_snapshot_corte_y_copia(tmp_path):
++    mod=importar('benchmark_final_2019'); f=tmp_path/'fuente'; d=tmp_path/'copia'
++    for rel in ('crudo/201909.parquet','crudo/201910.parquet','etiquetas/201907.parquet','etiquetas/201908.parquet',
++                'scores/v3/201905.parquet','scores/v4/201905.parquet','scores/promedio/201905.parquet',
++                'scores/v3/201906.parquet','scores/v4/201906.parquet','scores/promedio/201906.parquet',
++                'features/v3_o201908_x/201909.parquet','features/v3_o201911_x/201909.parquet'):
++        p=f/rel; p.parent.mkdir(parents=True,exist_ok=True); p.write_text('original')
++    mod.snapshot(f,d,201910,cargar())
++    assert not (d/'crudo/201910.parquet').exists()
++    assert not (d/'etiquetas/201908.parquet').exists()
++    assert not (d/'features/v3_o201911_x').exists()
++    assert (d/'etiquetas/201907.parquet').exists()
++    (d/'crudo/201909.parquet').write_text('nuevo')
++    assert (f/'crudo/201909.parquet').read_text()=='original'
++
++
++def test_hilos_fijos(tmp_path):
++    cfg=cargar(); cfg.update(cargar(RAIZ/'config/stacking_experimental.toml'))
++    cfg.update(cargar(RAIZ/'config/integracion_experimental.toml'))
++    cfg['integracion']['hilos']=8
++    with pytest.raises(ValueError,match='hilos incompatible'):
++        ciclo.ciclo_mensual(None,cfg,202001,tmp_path/'input',tmp_path/'out',6)
+diff --git a/tests/test_integracion.py b/tests/test_integracion.py
+index ab346dd..a8b501c 100644
+--- a/tests/test_integracion.py
++++ b/tests/test_integracion.py
+@@ -36,7 +36,7 @@ def test_arranque_proxy_y_stackings(integrado):
+             assert d['scores']==I.NOMBRE and d['referencia_proxy']
+             assert d['estrategia']=='general_respaldo_adaptativa'
+         else:
+-            assert st['activo'] and d['scores']=='stacking_general_temporal'
++            assert st['activo'] and d['scores']=='stacking_general_contemporaneo'
+             assert d['referencias']['ranking_referencia']==I.NOMBRE
+             assert d['referencia_proxy'] and not d['referencia_arranque']
+         assert d['ultimo_target']['mes']<=j-2 if j%100>2 else True
+@@ -105,3 +105,18 @@ def test_config_inmutable(integrado,monkeypatch):
+     cfg['produccion']['semillas']+=1
+     with pytest.raises(RuntimeError,match='Configuración integrada incompatible'):
+         I.verificar_config(e,cfg)
++
++
++def test_principal_configurable(integrado):
++    e,cfg=integrado
++    cfg['integracion']['stacking_principal']='temporal'
++    st=I.puntuar(e,cfg,202005)
++    assert st['principal']=='temporal'
++    d=I.decidir(e,cfg,202005,st)
++    assert d['scores']=='stacking_general_temporal'
++    assert set(d['envios_stacking_sombra'])=={'contemporaneo','contemporaneo_robusto','robusto'}
++    assert st['modos']['contemporaneo_robusto']['activo']
++    meta=json.loads(P._ruta_meta(e,'stacking_general_contemporaneo_robusto',202005).read_text())
++    assert meta['rezagos']==[] and meta['pesos_mes']['202003']==.25
++    cfg['integracion']['stacking_principal']='robusto'
++    with pytest.raises(ValueError): I.principal(cfg)
+diff --git a/tests/test_modelos_extendidos.py b/tests/test_modelos_extendidos.py
+index ffb03f1..7a9f106 100644
+--- a/tests/test_modelos_extendidos.py
++++ b/tests/test_modelos_extendidos.py
+@@ -80,3 +80,12 @@ def test_matrices_rechazan_futuro_y_etiqueta_incorrecta(datos):
+     f.escribir_una_vez(et,'etiquetas',201911,forzar=True)
+     with pytest.raises(ValueError,match='madurez'):
+         E.matriz_v6(f,cfg,[201911],201908,202001,True)
++
++
++def test_v5_tres_semillas(datos):
++    cfg,f,d=datos
++    cfg['produccion']['semillas']=3
++    E.modelo_base(f,d,cfg,'v5',201908,2,retrospectivo=True)
++    meta=json.loads(P._ruta_meta(d,'v5',201908).read_text())
++    assert meta['semillas']==[cfg['produccion']['semilla_base']+1000*i for i in range(3)]
++    assert E.modelo_base(f,d,cfg,'v5',201908,2,retrospectivo=True)['reutilizado']

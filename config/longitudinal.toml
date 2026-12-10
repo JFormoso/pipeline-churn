@@ -1,0 +1,15 @@
+# Selección semántica previa a la evaluación. Los nombres ausentes se reportan.
+ventana = 6
+montos = [
+  "mcuentas_saldo", "mcuenta_corriente", "mcaja_ahorro", "mpayroll",
+  "mtarjeta_visa_consumo", "mtarjeta_master_consumo", "mextraccion_autoservicio",
+  "mtransferencias_recibidas", "mtransferencias_emitidas", "mcheques_depositados",
+  "Visa_msaldoactual", "Master_msaldoactual", "Visa_mconsumototal", "Master_mconsumototal",
+]
+cantidades = [
+  "cproductos", "ctarjeta_visa", "ctarjeta_master", "ctarjeta_visa_transacciones",
+  "ctarjeta_master_transacciones", "cextraccion_autoservicio", "ctransferencias_recibidas",
+  "ctransferencias_emitidas", "ccallcenter_transacciones", "chomebanking_transacciones",
+  "cmobile_app_trx", "cpayroll_trx",
+]
+indicadores = ["tcallcenter", "thomebanking", "tmobile_app"]
