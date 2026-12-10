@@ -1,6 +1,6 @@
 # Pipeline mensual de churn bancario
 
-Pipeline de aprendizaje automático para anticipar **BAJA+2**, estimar el riesgo de baja de cada cliente y seleccionar una campaña de contactos según su rentabilidad esperada. El sistema simula una puesta en producción mensual: incorpora los datos nuevos, reconstruye las etiquetas que ya pueden conocerse, controla la calidad de los datos, reentrena los modelos y actualiza un reporte acumulativo.
+Pipeline de  aprendizaje automático para anticipar **BAJA+2**, estimar el riesgo de baja de cada cliente y seleccionar una campaña de contactos según su rentabilidad esperada. El sistema simula una puesta en producción mensual: incorpora los datos nuevos, reconstruye las etiquetas que ya pueden conocerse, controla la calidad de los datos, reentrena los modelos y actualiza un reporte acumulativo.
 
 La solución combina tres variantes de LightGBM (v3, v4 y v5) mediante una regresión logística regularizada (*stacking*). Se comparan estrategias alternativas, pero se genera una única recomendación oficial por cliente. La ejecución se realiza localmente, mediante scripts de Python y Bash, sin necesidad de un servicio externo.
 
