@@ -187,12 +187,12 @@ flowchart TD
     D --> E[Construcción de features]
     E --> F[Entrenamiento de v3, v4 y v5]
     F --> G[Scores del mes actual]
-    H[Scores históricos y etiquetas maduras] --> I[Entrenamiento del stacking]
+    H[Scores históricos y etiquetas maduras] --> I[Entrenamiento del stacking (Reg. logística)]
     G --> J[Predicción del stacking]
     I --> J
     J --> K[Umbral económico y decisión]
     K --> L[CSV de entrega]
-    K --> M[Reporte acumulativo]
+    K --> M[Dashboard (reporte acumulativo)]
     C --> M
     D --> M
 ```
